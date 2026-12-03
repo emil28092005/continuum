@@ -1,0 +1,58 @@
+x-app: &app
+  image: continuum:local
+  build: .
+  restart: unless-stopped
+  depends_on:
+    db:
+      condition: service_healthy
+  environment:
+    DATABASE_URL: postgresql://continuum:${POSTGRES_PASSWORD:?Run scripts/demo or configure .env}@db:5432/continuum
+    APP_BASE_URL: ${APP_BASE_URL:-http://127.0.0.1:8080}
+    CONTINUUM_DEMO: ${CONTINUUM_DEMO:-false}
+    CONTINUUM_SEED_SAMPLE: ${CONTINUUM_SEED_SAMPLE:-false}
+    BIND_ADDR: 0.0.0.0:8080
+    OIDC_ISSUER: ${OIDC_ISSUER:-}
+    OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+    OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+    OIDC_BOOTSTRAP_EMAIL: ${OIDC_BOOTSTRAP_EMAIL:-}
+    GITHUB_WEBHOOK_KEY: ${GITHUB_WEBHOOK_KEY:?Configure GITHUB_WEBHOOK_KEY}
+    GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    GITHUB_TOKEN_REPOSITORY: ${GITHUB_TOKEN_REPOSITORY:-}
+    GITHUB_TOKEN_PROJECT_ID: ${GITHUB_TOKEN_PROJECT_ID:-}
+    DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-}
+    RUST_LOG: continuum=info
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: continuum
+      POSTGRES_USER: continuum
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "continuum", "-d", "continuum"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    <<: *app
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:${CONTINUUM_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  worker:
+    <<: *app
+    command: ["worker"]
+
+volumes:
+  pgdata:

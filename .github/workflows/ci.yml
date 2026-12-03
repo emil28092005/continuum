@@ -1,0 +1,52 @@
+name: Continuum
+on: [push, pull_request]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: continuum
+          POSTGRES_DB: continuum
+          POSTGRES_PASSWORD: continuum-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U continuum"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://continuum:continuum-test@127.0.0.1:5432/continuum
+      APP_BASE_URL: http://127.0.0.1:8080
+      CONTINUUM_DEMO: "true"
+      CONTINUUM_SEED_SAMPLE: "true"
+      GITHUB_TEST_API_BASE: http://127.0.0.1:8089/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build web
+        run: npm --prefix web ci && npm --prefix web run build
+      - name: Build and test Rust
+        run: |
+          rustup update stable --no-self-update
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked
+      - name: API smoke
+        run: |
+          target/debug/continuum serve > api.log 2>&1 &
+          target/debug/continuum worker > worker.log 2>&1 &
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+          curl --retry 20 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:8080/health/ready
+          python3 tests/smoke.py
+          python3 tests/git_branches.py
+          python3 tests/git_import.py
+          python3 tests/project_invites.py

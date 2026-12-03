@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "$0")/.."
+docker compose version >/dev/null
+if [[ ! -e .env ]]; then
+  (
+    umask 077
+    set -o noclobber
+    printf 'CONTINUUM_DEMO=true\nAPP_BASE_URL=http://127.0.0.1:8080\nPOSTGRES_PASSWORD=%s\nGITHUB_WEBHOOK_KEY=%s\n' \
+      "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+  )
+fi
+printf 'Continuum · http://127.0.0.1:8080\n'
+exec docker compose up --build
