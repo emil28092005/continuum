@@ -21,27 +21,26 @@ function PersonField({ people, value, onChange }: { people: Person[]; value: str
 }
 
 export function TaskDialog({ project, close, done }: { project: Project; close: () => void; done: (message: string) => void }) {
-  const members = useQuery<Person[]>(api(base(project) + "/members"), 0);
   const action = useAction();
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [acceptance, setAcceptance] = useState("");
-  const [assignee, setAssignee] = useState("");
+  const [text, setText] = useState("");
   return <Dialog title="Новая задача" close={close}><form className="form" onSubmit={(event) => {
     event.preventDefault();
+    const value = text.trim();
+    if (!value) return;
+    const [firstLine, ...details] = value.split(/\r?\n/);
+    const title = Array.from(firstLine.trim()).slice(0, 120).join("").trimEnd();
+    const description = title === firstLine.trim() ? details.join("\n").trim() : value;
     void action.run(async () => {
-      const entry = await request<Task>(api(base(project) + "/tasks"), "POST", { title, description, acceptance, assignee_id: assignee || null });
+      const entry = await request<Task>(api(base(project) + "/tasks"), "POST", { title, description });
       window.location.hash = "#tasks/" + entry.id;
       done("Создана задача " + entry.key);
     });
   }}>
-    <label>Название<input autoFocus required maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)}/></label>
-    <label>Описание<textarea rows={3} value={description} maxLength={5000} onChange={(event) => setDescription(event.target.value)} /></label>
-    <label>Критерии приёмки<textarea rows={2} value={acceptance} maxLength={5000} onChange={(event) => setAcceptance(event.target.value)} /></label>
-    <WithData query={members}>{(people) => <PersonField people={people} value={assignee} onChange={setAssignee} />}</WithData>
+    <label>Текст задачи<textarea autoFocus required rows={7} maxLength={5000} value={text}
+      placeholder="Опишите, что нужно сделать" onChange={(event) => setText(event.target.value)} /></label>
     <Problem error={action.error} />
     <div className="form-actions"><button type="button" className="button secondary" onClick={close}>Отмена</button>
-      <button className="button primary" disabled={action.busy}>Создать задачу</button></div>
+      <button className="button primary" disabled={action.busy || !text.trim()}>Создать задачу</button></div>
   </form></Dialog>;
 }
 

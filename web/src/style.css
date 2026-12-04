@@ -664,7 +664,16 @@ dialog .form { padding: 15px 17px; }
 .answer-label { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--accent); margin-bottom: 7px; }
 .answer-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.7; }
 .answer-progress { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--muted); font-size: 12px; }
-.chat-citations { margin-top: 12px; display: grid; gap: 5px; }
+.chat-sources { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.chat-sources > summary { cursor: pointer; width: fit-content; padding: 3px 0; }
+.chat-sources > summary span { margin-left: 4px; }
+.chat-citations { margin-top: 6px; display: grid; gap: 5px; }
+.context-saved { display: flex; align-items: center; gap: 9px; padding: 9px 12px; width: fit-content; max-width: 100%; border: 1px solid var(--edge); border-radius: 8px; }
+.context-saved > svg { flex: 0 0 auto; color: var(--accent); }
+.context-saved a { overflow-wrap: anywhere; }
+.context-saved a:hover { text-decoration: underline; }
+.context-saved small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.context-file-body { max-height: min(58vh, 620px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .citation { border-left: 2px solid #6f5c91; padding-left: 8px; color: var(--muted); font-size: 12px; }
 .citation summary { cursor: pointer; color: var(--accent); padding: 4px 0; overflow-wrap: anywhere; }
 .citation summary svg { vertical-align: text-bottom; margin-right: 5px; }

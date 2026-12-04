@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 let csrf = "";
 export const setCsrf = (value: string) => { csrf = value; };
@@ -26,6 +26,7 @@ export async function request<T>(path: string, method = "GET", data?: unknown, s
 export type Query<T> = { data?: T; error?: Error; loading: boolean; reload: () => void };
 export function useQuery<T>(path: string | undefined, revision: number, poll = 0): Query<T> {
   const [reloadId, setReloadId] = useState(0);
+  const reload = useCallback(() => setReloadId((n) => n + 1), []);
   const [state, setState] = useState<{ path: string; data?: T; error?: Error }>();
   useEffect(() => {
     if (!path) return;
@@ -47,7 +48,7 @@ export function useQuery<T>(path: string | undefined, revision: number, poll = 0
     return () => { controller.abort(); clearTimeout(timer); };
   }, [path, revision, poll, reloadId]);
   const matching = state?.path === path ? state : undefined;
-  return { data: matching?.data, error: matching?.error, loading: Boolean(path && !matching), reload: () => setReloadId((n) => n + 1) };
+  return { data: matching?.data, error: matching?.error, loading: Boolean(path && !matching), reload };
 }
 
 export function asError(error: unknown): Error {

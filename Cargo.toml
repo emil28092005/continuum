@@ -10,6 +10,7 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 hmac = "0.12"
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }

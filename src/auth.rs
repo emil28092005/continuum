@@ -28,6 +28,22 @@ pub struct Session {
     session_hash: String,
 }
 
+impl Session {
+    pub async fn active(&self, db: &mut sqlx::PgConnection) -> Result<()> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id_hash=$1
+             AND expires_at>now() AND last_used_at>now()-interval '2 hours')",
+        )
+        .bind(&self.session_hash)
+        .fetch_one(db)
+        .await?;
+        if !active {
+            return Err(ApiError::unauthenticated());
+        }
+        Ok(())
+    }
+}
+
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)

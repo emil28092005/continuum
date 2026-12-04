@@ -162,7 +162,8 @@ function Shell({ me, refresh }: { me: Me; refresh: () => void }) {
 
   function body(project: Project) {
     switch (route.screen) {
-      case "assistant": return <Assistant project={project} revision={revision} configured={me.deepseek_available} done={done} />;
+      case "assistant": return <Assistant key={project.id} project={project} revision={revision} configured={me.deepseek_available}
+        fileId={route.segments[0] === "context" ? route.segments[1] : undefined} done={done} />;
       case "agents": return <Agents project={project} revision={revision} done={done} />;
       case "documents": return <Documents project={project} revision={revision} segments={route.segments} open={setPublication}/>;
       case "changes": return <Changes project={project} revision={revision} selectedId={route.segments[0]} changeId={route.segments[1]} done={done}/>;

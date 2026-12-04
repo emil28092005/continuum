@@ -1,6 +1,8 @@
 mod assistant;
 mod auth;
 mod context;
+mod context_bank;
+mod deepseek_stream;
 mod documents;
 mod drafts;
 mod fixture;
@@ -311,6 +313,7 @@ fn router(app: App) -> Router {
         .merge(worker::routes())
         .merge(fixture::routes())
         .merge(assistant::routes())
+        .merge(context_bank::routes())
         .merge(drafts::routes())
         .merge(mcp::routes())
         .fallback(|| async { ApiError::missing() });

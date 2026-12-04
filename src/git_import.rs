@@ -121,14 +121,14 @@ struct RemoteRepository {
 }
 
 #[derive(Deserialize)]
-struct Ref {
-    sha: String,
+pub(crate) struct Ref {
+    pub(crate) sha: String,
 }
 
 #[derive(Deserialize)]
-struct RemoteBranch {
-    name: String,
-    commit: Ref,
+pub(crate) struct RemoteBranch {
+    pub(crate) name: String,
+    pub(crate) commit: Ref,
 }
 
 #[derive(Deserialize)]
@@ -350,7 +350,7 @@ fn invalid_response() -> Failure {
     Failure::permanent("GitHub вернул неполные данные. Повторите импорт.")
 }
 
-async fn read<T: DeserializeOwned>(
+pub(crate) async fn read<T: DeserializeOwned>(
     app: &App,
     project: Uuid,
     name: &str,

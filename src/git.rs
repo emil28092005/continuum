@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use futures_util::{StreamExt, stream};
+
 use axum::{
     Json, Router,
     body::Bytes,
@@ -976,7 +978,7 @@ async fn read_repository(app: &App, project: Uuid, id: Uuid) -> Result<Repo> {
     Ok(repo)
 }
 
-async fn contents(app: &App, repo: &Repo, path: &str) -> Result<Value> {
+async fn contents(app: &App, repo: &Repo, path: &str, reference: &str) -> Result<Value> {
     if app.config.sample && repo.full_name == crate::fixture::REPOSITORY {
         let snippet = "public void Build(Module module) {\n    crew.Reserve(2);\n    inventory.ConsumeAlloy(10);\n    scheduler.Schedule(module, GameHours(12));\n}";
         if path == "Game/Construction.cs" {
@@ -999,7 +1001,6 @@ async fn contents(app: &App, repo: &Repo, path: &str) -> Result<Value> {
             .expect("fixed hierarchical URL")
             .extend(path.split('/'));
     }
-    let reference = repo.head.as_deref().unwrap_or(&repo.branch);
     if !reference.is_empty() {
         url.query_pairs_mut().append_pair("ref", reference);
     }
@@ -1070,7 +1071,13 @@ pub async fn list_files(
 ) -> Result<Vec<Value>> {
     let path = file_path(path, true)?;
     let repo = read_repository(app, project, repository).await?;
-    let data = contents(app, &repo, path).await?;
+    let data = contents(
+        app,
+        &repo,
+        path,
+        repo.head.as_deref().unwrap_or(&repo.branch),
+    )
+    .await?;
     let items = data
         .as_array()
         .ok_or_else(|| ApiError::bad("Укажите путь к каталогу."))?;
@@ -1085,6 +1092,150 @@ pub async fn list_files(
         .take(100)
         .map(|item| json!({"path":item["path"],"type":item["type"],"size":item["size"]}))
         .collect())
+}
+
+fn project_log_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    ["md", "txt", "markdown"]
+        .iter()
+        .any(|item| extension.eq_ignore_ascii_case(item))
+        && stem
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>()
+            .eq_ignore_ascii_case("projectlog")
+}
+
+async fn log_on_ref(
+    app: &App,
+    repo: &Repo,
+    branch: &str,
+    reference: &str,
+) -> Option<crate::sources::Source> {
+    let root = contents(app, repo, "", reference).await.ok()?;
+    let items = root.as_array()?;
+    let find_log = |entries: &[Value]| {
+        entries
+            .iter()
+            .filter(|item| item["type"] == "file")
+            .filter_map(|item| item["path"].as_str())
+            .find(|path| project_log_path(path) && file_path(path, false).is_ok())
+            .map(str::to_owned)
+    };
+    let mut path = find_log(items);
+    if path.is_none() {
+        for directory in items
+            .iter()
+            .filter(|item| item["type"] == "dir")
+            .filter_map(|item| item["path"].as_str())
+            .filter(|path| matches!(path.to_ascii_lowercase().as_str(), "docs" | "documentation"))
+        {
+            if let Ok(value) = contents(app, repo, directory, reference).await
+                && let Some(entries) = value.as_array()
+                && let Some(found) = find_log(entries)
+            {
+                path = Some(found);
+                break;
+            }
+        }
+    }
+    let path = path?;
+    let mut source = read_text_source(app, repo, &path, reference).await.ok()?;
+    source.title = format!("{path} · {} · {branch}", repo.full_name);
+    source.kind = "project_log".into();
+    Some(source)
+}
+
+pub async fn project_log(
+    app: &App,
+    project: Uuid,
+    repository: Uuid,
+    question: &str,
+) -> Option<crate::sources::Source> {
+    use std::{collections::BTreeMap, time::Duration};
+
+    let repo = read_repository(app, project, repository).await.ok()?;
+    if app.config.sample && repo.full_name == crate::fixture::REPOSITORY {
+        return None;
+    }
+    let mut observed = sqlx::query_as::<_, (String, String)>(
+        "SELECT b.name,b.head FROM repository_branches b
+         LEFT JOIN commits c ON c.repository_id=b.repository_id AND c.sha=b.head
+         WHERE b.repository_id=$1 AND NOT b.deleted AND b.head IS NOT NULL AND ($2 OR b.name=$3)
+         ORDER BY c.committed_at DESC NULLS LAST,(b.name=$3) DESC,b.updated_at DESC,b.name LIMIT 50",
+    )
+    .bind(repository).bind(repo.track_all).bind(&repo.branch).fetch_all(&app.db).await.ok()?;
+    if !repo.branch.is_empty() && !observed.iter().any(|(branch, _)| branch == &repo.branch) {
+        observed.push((
+            repo.branch.clone(),
+            repo.head.clone().unwrap_or_else(|| repo.branch.clone()),
+        ));
+    }
+    // Resolve current heads even when a repository has not configured a push webhook.
+    let mut url = github_endpoint(app, &repo.full_name, &["branches"]);
+    url.query_pairs_mut()
+        .append_pair("per_page", "100")
+        .append_pair("page", "1");
+    if let Ok(Ok((remote, more))) = tokio::time::timeout(
+        Duration::from_millis(2400),
+        git_import::read::<Vec<git_import::RemoteBranch>>(app, project, &repo.full_name, url),
+    )
+    .await
+    {
+        let mut refs = remote
+            .into_iter()
+            .filter_map(|item| {
+                let sha = item.commit.sha;
+                (branch_name(&item.name)
+                    && oid(&sha)
+                    && (repo.track_all || item.name == repo.branch))
+                    .then_some((item.name, sha))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut changed = Vec::new();
+        observed.retain_mut(|(branch, head)| match refs.remove(branch) {
+            Some(sha) if sha != *head => {
+                changed.push((branch.clone(), sha));
+                false
+            }
+            Some(_) => true,
+            None => more || branch == &repo.branch,
+        });
+        changed.extend(refs);
+        changed.extend(observed);
+        observed = changed;
+    }
+
+    let named_branch = observed
+        .iter()
+        .any(|(branch, _)| names_branch(question, branch));
+    let mut seen = BTreeSet::new();
+    let candidates = observed
+        .into_iter()
+        .filter(|(branch, _)| !named_branch || names_branch(question, branch))
+        .filter(|(_, head)| seen.insert(head.clone()))
+        .take(12);
+    let mut logs = stream::iter(candidates.map(|(branch, head)| {
+        let repo = &repo;
+        async move { log_on_ref(app, repo, &branch, &head).await }
+    }))
+    .buffered(4);
+    while let Some(log) = logs.next().await {
+        if log.is_some() {
+            return log;
+        }
+    }
+    None
+}
+
+fn names_branch(question: &str, branch: &str) -> bool {
+    question.split_whitespace().any(|word| {
+        word.trim_matches(|ch| matches!(ch, '`' | '\'' | '"' | ',' | ')' | '(' | '?' | '!' | ':'))
+            == branch
+    })
 }
 
 pub async fn repository_file(
@@ -1103,11 +1254,24 @@ pub async fn repository_file_at(
     path: &str,
     offset: usize,
 ) -> Result<crate::sources::Source> {
-    use base64::Engine;
-
     let path = file_path(path, false)?;
     let repo = read_repository(app, project, repository).await?;
-    let file = contents(app, &repo, path).await?;
+    let reference = repo.head.as_deref().unwrap_or(&repo.branch);
+    let mut source = read_text_source(app, &repo, path, reference).await?;
+    source.truncated = source.text.chars().count() > offset.saturating_add(6500);
+    source.text = source.text.chars().skip(offset).take(6500).collect();
+    Ok(source)
+}
+
+async fn read_text_source(
+    app: &App,
+    repo: &Repo,
+    path: &str,
+    reference: &str,
+) -> Result<crate::sources::Source> {
+    use base64::Engine;
+
+    let file = contents(app, repo, path, reference).await?;
     if file["type"] != "file"
         || file["encoding"] != "base64"
         || file["size"].as_u64().is_none_or(|size| size > 128 * 1024)
@@ -1129,7 +1293,6 @@ pub async fn repository_file_at(
             "Файл содержит бинарные данные или признаки секрета.",
         ));
     }
-    let reference = repo.head.as_deref().unwrap_or(&repo.branch);
     let mut href = url::Url::parse("https://github.com/").expect("fixed GitHub origin");
     {
         let mut segments = href.path_segments_mut().expect("fixed hierarchical URL");
@@ -1153,8 +1316,8 @@ pub async fn repository_file_at(
         } else {
             href.into()
         },
-        text: text.chars().skip(offset).take(6500).collect(),
-        truncated: text.chars().count() > offset.saturating_add(6500),
+        text,
+        truncated: false,
     })
 }
 

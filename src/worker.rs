@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::{
     ApiError, App, Result, assistant,
     auth::Session,
+    context_bank,
     documents::Section,
     drafts, event, git, git_import,
     intelligence::{self, Change, Failure},
@@ -149,7 +150,7 @@ async fn claim(db: &PgPool) -> std::result::Result<Option<Job>, sqlx::Error> {
 async fn work(app: &App, job: &Job) -> std::result::Result<Outcome, Failure> {
     if job.kind == "answer" {
         return Ok(Outcome::Answer(
-            assistant::answer(app, job.project_id, job.id, job.input_id).await?,
+            assistant::answer(app, job.project_id, job.id, job.lease_token, job.input_id).await?,
         ));
     }
     if job.kind == "task_draft" {
@@ -216,6 +217,21 @@ async fn finish(
     } else {
         outcome
     };
+    let outcome = match outcome {
+        Ok(Outcome::Answer(answer)) if answer.file.is_some() => {
+            let user = answer.file.as_ref().expect("context file author").0;
+            match Project::access(&mut tx, job.project_id, user, Role::Member).await {
+                Ok(_) => Ok(Outcome::Answer(answer)),
+                Err(error) if matches!(error.0, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+                    Err(Failure::permanent(
+                        "Доступ для записи в банк контекста истёк.",
+                    ))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        other => other,
+    };
     match outcome {
         Ok(Outcome::Comparison { mode, changes }) => {
             for (index, change) in changes.iter().enumerate() {
@@ -252,8 +268,11 @@ async fn finish(
             succeed(&mut tx, job.id).await?;
         }
         Ok(Outcome::Answer(answer)) => {
+            if let Some((_, file)) = answer.file {
+                context_bank::save(&mut tx, job.project_id, job.input_id, file).await?;
+            }
             sqlx::query(
-                "UPDATE assistant_turns SET answer=$3,citations=$4 WHERE id=$1 AND project_id=$2",
+                "UPDATE assistant_turns SET answer=$3,citations=$4,preview=NULL,preview_lease=NULL WHERE id=$1 AND project_id=$2",
             )
             .bind(job.input_id)
             .bind(job.project_id)
@@ -285,6 +304,14 @@ async fn finish(
             }
         }
         Err(failure) => {
+            if job.kind == "answer" {
+                sqlx::query(
+                    "UPDATE assistant_turns SET preview=NULL,preview_lease=NULL WHERE id=$1",
+                )
+                .bind(job.input_id)
+                .execute(&mut *tx)
+                .await?;
+            }
             let retry = failure.retry_after.filter(|_| job.attempts < MAX_ATTEMPTS);
             let delay = retry.map_or(0, |minimum| {
                 intelligence::retry_delay(job.attempts, minimum)

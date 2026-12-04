@@ -49,15 +49,25 @@ pub async fn search(
                   '#tasks/' || t.id::text, concat_ws(E'\n',t.description,t.acceptance,'Статус: ' || t.status),t.created_at
            FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=$1 AND NOT t.archived
            UNION ALL
+           SELECT 'context_file',f.filename,'#assistant/context/' || f.id::text,f.content,f.created_at
+           FROM (
+             SELECT DISTINCT ON (lower(filename)) id,filename,content,created_at
+             FROM assistant_context_files WHERE project_id=$1
+             ORDER BY lower(filename),created_at DESC,id DESC
+           ) f
+           WHERE EXISTS(SELECT 1 FROM unnest($2::text[]) term
+             WHERE strpos(lower(f.filename),term)>0 OR strpos(lower(f.content),term)>0)
+           UNION ALL
            SELECT 'commit',r.full_name || ' ' || left(c.sha,8),
                   CASE WHEN p.demo THEN '#overview/git' ELSE 'https://github.com/' || r.full_name || '/commit/' || c.sha END,
                   concat_ws(E'\n',c.message,c.summary),coalesce(c.committed_at,c.created_at)
            FROM commits c JOIN repositories r ON r.id=c.repository_id JOIN projects p ON p.id=c.project_id WHERE c.project_id=$1
         )
         SELECT kind,title,href,left(text,1800) AS text, char_length(text)>1800 AS truncated FROM candidates
-        ORDER BY (SELECT count(*) FROM unnest($2::text[]) term
+        ORDER BY (kind='context_file' AND lower(title)=ANY($2::text[])) DESC,
+            (SELECT count(*) FROM unnest($2::text[]) term
             WHERE strpos(lower(title),term)>0 OR strpos(lower(text),term)>0) DESC,
-            CASE kind WHEN 'document' THEN 0 WHEN 'task' THEN 1 ELSE 2 END,touched DESC,href
+            CASE kind WHEN 'document' THEN 0 WHEN 'task' THEN 1 WHEN 'context_file' THEN 2 ELSE 3 END,touched DESC,href
         LIMIT $3",
     ).bind(project).bind(terms).bind(limit.clamp(1,12)).fetch_all(db).await?;
     Ok(entries)

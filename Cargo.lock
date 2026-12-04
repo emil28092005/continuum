@@ -257,6 +257,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dotenvy",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "openidconnect",

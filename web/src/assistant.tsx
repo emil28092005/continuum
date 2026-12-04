@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { BookOpen, Check, Code2, Copy, FileText, GitBranch, ListTodo, LoaderCircle, LockKeyhole, MessageSquare, PanelRight, Plus, Send, X } from "lucide-react";
+import { ArrowDownToLine, BookOpen, Check, Code2, Copy, FileText, GitBranch, ListTodo, LoaderCircle, LockKeyhole, MessageSquare, PanelRight, Plus, Send, X } from "lucide-react";
 import { admin, api, base, date, edit, gitPage, request, useAction, useQuery, type Artifact, type JobStatus, type Project, type ProjectRef, type Repo, type Task } from "./data";
 import { Badge, Dialog, Empty, JobTag, Page, Popup, Problem, Tag, WithData } from "./ui";
 
 type Citation = { kind: string; title: string; href: string; quote: string };
 type Draft = { title: string; description: string; steps: string; acceptance: string; question: string | null };
+type ContextFile = { id: string; filename: string; created_at: string };
 type Turn = {
   id: string;
   question: string;
   answer: string | null;
   file_path: string | null;
   citations: Citation[];
+  preview: string | null;
+  context_file: Pick<ContextFile, "id" | "filename"> | null;
   status: JobStatus;
   last_error: string | null;
   draft: Draft | null;
@@ -19,6 +22,7 @@ type Turn = {
 };
 
 const running = (status: JobStatus) => status === "queued" || status === "running" || status === "retry_wait";
+type TurnUpdate = Pick<Turn, "id" | "status" | "answer" | "preview" | "citations" | "last_error" | "context_file">;
 const questionHints = [
   "Попроси меня объяснить последние изменения",
   "Попроси меня составить список задач по требованиям",
@@ -49,8 +53,8 @@ export function AssistantCapabilities({ project, revision, close }: {
   </Dialog>;
 }
 
-export function Assistant({ project, revision, configured, done }: {
-  project: Project; revision: number; configured: boolean; done: (message: string) => void;
+export function Assistant({ project, revision, configured, fileId, done }: {
+  project: Project; revision: number; configured: boolean; fileId?: string; done: (message: string) => void;
 }) {
   const route = api(base(project));
   const history = useQuery<Turn[]>(route + "/assistant/turns", revision, 2500);
@@ -58,26 +62,58 @@ export function Assistant({ project, revision, configured, done }: {
   const action = useAction();
   const [question, setQuestion] = useState("");
   const [draftMode, setDraftMode] = useState(false);
+  const [contextMode, setContextMode] = useState(false);
   const [hint, setHint] = useState(0);
   const [context, setContext] = useState<"unopened" | "open" | "closed">("unopened");
   const [submittedTurn, setSubmittedTurn] = useState<string>();
+  const [submittedAnswer, setSubmittedAnswer] = useState<string>();
+  const [update, setUpdate] = useState<TurnUpdate>();
   const contextOpen = context === "open";
   const documents = useQuery<Artifact[]>(context === "unopened" ? undefined : route + "/artifacts", revision);
+  const bank = useQuery<ContextFile[]>(context === "unopened" ? undefined : route + "/assistant/context", revision, contextOpen ? 8000 : 0);
+  const file = useQuery<Pick<ContextFile, "id" | "filename"> & { content: string }>(
+    fileId ? route + "/assistant/context/" + encodeURIComponent(fileId) : undefined, revision,
+  );
   const [path, setPath] = useState("");
   const [attach, setAttach] = useState(false);
   const [selectedRepo, setSelectedRepo] = useState("");
   const thread = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const followsReply = useRef(true);
   const contextButton = useRef<HTMLButtonElement>(null);
   const allowed = project.ai_enabled && configured;
   const canDraft = edit(project.role);
   const drafting = draftMode && canDraft;
   const repo = repositories.data?.find((item) => item.id === selectedRepo) ?? repositories.data?.[0];
-  const pending = history.data?.some((turn) => running(turn.status));
-  const last = history.data?.at(-1);
-  const stamp = last ? last.id + last.status + (last.revision ?? "") : "";
+  const turns = history.data?.map((turn) => update?.id === turn.id && running(turn.status) ? { ...turn, ...update } : turn);
+  const pending = turns?.some((turn) => running(turn.status)) || Boolean(submittedAnswer && !turns?.some((turn) => turn.id === submittedAnswer));
+  const submittedStatus = history.data?.find((turn) => turn.id === submittedAnswer)?.status;
+  const activeAnswer = history.data?.find((turn) => turn.draft === null && running(turn.status));
+  const streamId = submittedAnswer && (!submittedStatus || running(submittedStatus)) ? submittedAnswer : activeAnswer?.id;
+  const reloadHistory = history.reload;
+  const reloadBank = bank.reload;
+  const last = turns?.at(-1);
+  const stamp = last ? [last.id, last.status, last.revision, last.preview?.length].join(":") : "";
   const empty = !question;
   useEffect(() => {
-    if (thread.current) thread.current.scrollTop = thread.current.scrollHeight;
+    if (!streamId) return;
+    const source = new EventSource(route + "/assistant/turns/" + streamId + "/stream");
+    source.onmessage = (event) => {
+      const next = JSON.parse(event.data) as TurnUpdate;
+      setUpdate(next);
+      if (!running(next.status)) {
+        source.close();
+        reloadHistory();
+        if (next.context_file) reloadBank();
+      }
+    };
+    return () => source.close();
+  }, [route, streamId, reloadHistory, reloadBank]);
+  useEffect(() => {
+    if (submittedStatus && !running(submittedStatus)) setSubmittedAnswer(undefined);
+  }, [submittedStatus]);
+  useEffect(() => {
+    if (thread.current && followsReply.current) thread.current.scrollTop = thread.current.scrollHeight;
   }, [stamp]);
   useEffect(() => {
     if (!empty || drafting) return;
@@ -85,25 +121,27 @@ export function Assistant({ project, revision, configured, done }: {
     return () => window.clearInterval(timer);
   }, [empty, drafting, canDraft]);
 
-  function send(text: string, file?: string | null) {
+  function send(text: string, file?: string | null, createContext = false) {
     if (!text.trim() || !allowed || pending || action.busy) return;
     void action.run(async () => {
       const { id } = await request<{ id: string }>(route + "/assistant/turns", "POST", {
         question: text,
         repository_id: file ? repo?.id : null,
         file_path: file || null,
+        create_context: createContext,
       });
+      followsReply.current = true;
       setSubmittedTurn(id);
-      setQuestion(""); setPath(""); setAttach(false);
+      setSubmittedAnswer(id);
+      setQuestion(""); setPath(""); setAttach(false); setContextMode(false);
       history.reload();
-      done("Вопрос отправлен");
     });
   }
 
   function submit() {
-    const command = canDraft && !drafting && !attach ? draftRequest.exec(question) : null;
+    const command = canDraft && !drafting && !contextMode && !attach ? draftRequest.exec(question) : null;
     if (!drafting && !command) {
-      send(question, attach ? path.trim() : null);
+      send(question, attach ? path.trim() : null, contextMode);
       return;
     }
     if (pending || action.busy) return;
@@ -129,9 +167,16 @@ export function Assistant({ project, revision, configured, done }: {
   function openContext() {
     setContext("open");
     documents.reload();
+    reloadBank();
   }
 
-  const hintText = drafting ? "Опиши задачу своими словами" : questionHints[canDraft ? hint : hint % 2];
+  function chooseContextFile() {
+    setDraftMode(false);
+    setContextMode(true);
+    input.current?.focus();
+  }
+
+  const hintText = drafting ? "Опиши задачу своими словами" : contextMode ? "Опиши файл, который нужно создать" : questionHints[canDraft ? hint : hint % 2];
   return <div className={"assistant-layout" + (contextOpen ? " context-open" : "")}>
     <section className="assistant-surface" aria-labelledby="assistant-heading">
       <div className="chat-top">
@@ -142,19 +187,32 @@ export function Assistant({ project, revision, configured, done }: {
           onKeyDown={(event) => {if (event.key === "Escape" && contextOpen) closeContext();}}
           onClick={contextOpen ? closeContext : openContext}><PanelRight size={16}/>Контекст</button>
       </div>
-      <div className="chat-history" ref={thread} role="log" aria-label="История диалога">
-        <WithData query={history}>{(turns) => turns.length ? turns.map((turn) => <article className="chat-turn" key={turn.id}
+      <div className="chat-history" ref={thread} role="log" aria-label="История диалога" onScroll={(event) => {
+        const area = event.currentTarget;
+        followsReply.current = area.scrollHeight - area.scrollTop - area.clientHeight < 96;
+      }}>
+        <WithData query={{ ...history, data: turns }}>{(items) => items.length ? items.map((turn) => <article className="chat-turn" key={turn.id}
           data-submitted={turn.id === submittedTurn || undefined}>
           <div className="chat-user">{turn.file_path && <small><Code2 size={14} />{turn.file_path}</small>}<p>{turn.question}</p></div>
-          {turn.answer && <div className="chat-answer">
-            <div className="answer-label"><MessageSquare size={15} />Ассистент</div><div className="answer-text">{turn.answer}</div>
-            {turn.citations.length > 0 && <div className="chat-citations" aria-label="Источники ответа">
+          {(turn.answer || turn.preview) && <div className="chat-answer">
+            <div className="answer-label"><MessageSquare size={15} />Ассистент</div>
+            {turn.context_file
+              ? <div className="context-saved"><FileText size={17}/><div>
+                <a href={"#assistant/context/" + turn.context_file.id}>{turn.context_file.filename}</a>
+                <small>Сохранён в банке контекста</small></div>
+                <a className="icon-button" aria-label="Скачать файл" href={route + "/assistant/context/" + turn.context_file.id + "/download"}><ArrowDownToLine size={17}/></a>
+              </div>
+              : <div className="answer-text" aria-live={turn.preview ? "off" : undefined}>{turn.answer || turn.preview}</div>}
+            {turn.citations.length > 0 && <details className="chat-sources">
+              <summary>Источники <span>{turn.citations.length}</span></summary>
+              <div className="chat-citations">
               {turn.citations.map((citation, index) => <details className="citation" key={citation.href + index}>
                 <summary><FileText size={14} />{citation.title}</summary>
                 <blockquote>{citation.quote}</blockquote>
                 <a className="text-button" href={citation.href} target={citation.href.startsWith("https:") ? "_blank" : undefined} rel="noreferrer">Открыть источник</a>
               </details>)}
-            </div>}
+              </div>
+            </details>}
           </div>}
           {running(turn.status) && <div className="answer-progress"><JobTag status={turn.status} />
             {turn.status === "retry_wait" && <span>{turn.last_error}</span>}</div>}
@@ -181,7 +239,7 @@ export function Assistant({ project, revision, configured, done }: {
         <form className="chat-composer" onSubmit={(event) => { event.preventDefault(); submit(); }}>
           <label className="sr-only" htmlFor="question">{drafting ? "Описание задачи" : "Вопрос ассистенту"}</label>
           <div className="chat-input">
-            <textarea id="question" value={question} onChange={(event) => setQuestion(event.target.value)} rows={2}
+            <textarea id="question" ref={input} value={question} onChange={(event) => setQuestion(event.target.value)} rows={2}
               placeholder={hintText} maxLength={1200} disabled={!allowed && !drafting}
               onKeyDown={(event) => {
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -204,9 +262,13 @@ export function Assistant({ project, revision, configured, done }: {
           <div className="chat-controls">
             <div className="button-row composer-options">
               {canDraft && <button type="button" className={"text-button draft-mode" + (drafting ? " chosen" : "")}
-                aria-pressed={drafting} onClick={() => setDraftMode((value) => !value)}><ListTodo size={16}/>Черновик задачи</button>}
-              {!drafting && repo && allowed && !attach && <Popup above label="Добавить вложение" icon={<Plus size={18}/>}>{(close) =>
-                <button type="button" onClick={() => {close();setAttach(true);}}><FileText size={16}/>Файл из GitHub</button>}
+                aria-pressed={drafting} onClick={() => {setContextMode(false);setDraftMode((value) => !value);}}><ListTodo size={16}/>Черновик задачи</button>}
+              {contextMode && <button type="button" className="text-button draft-mode chosen" onClick={() => setContextMode(false)}
+                aria-label="Отключить режим создания файла"><FileText size={16}/>Файл контекста<X size={13}/></button>}
+              {!drafting && allowed && ((repo && !attach) || (canDraft && !contextMode)) && <Popup above label="Добавить вложение" icon={<Plus size={18}/>}>{(close) => <>
+                {repo && !attach && <button type="button" onClick={() => {close();setAttach(true);}}><FileText size={16}/>Файл из GitHub</button>}
+                {canDraft && !contextMode && <button type="button" onClick={() => {close();chooseContextFile();}}><Plus size={16}/>Создать файл контекста</button>}
+              </>}
               </Popup>}
             </div>
             <button className="button primary send-button" disabled={(!allowed && !drafting) || !question.trim() || pending || action.busy}>
@@ -222,6 +284,16 @@ export function Assistant({ project, revision, configured, done }: {
       <div className="rail-content">
         <div className="context-heading"><h2 id="context-heading">Контекст</h2>
           <button className="icon-button" type="button" aria-label="Закрыть контекст" onClick={closeContext}><X size={17}/></button></div>
+        <section>
+          <h3>Банк контекста</h3>
+          <WithData query={bank}>{(items) => items.length ? items.map((item) => <div className="assistant-source" key={item.id}>
+            <FileText size={16}/><div><a href={"#assistant/context/" + item.id}>{item.filename}</a>
+              <span className="source-meta">{date(item.created_at)}</span></div>
+          </div>) : <p className="muted">Здесь появятся файлы, созданные ассистентом.</p>}</WithData>
+          {canDraft && allowed && <button className="text-button" type="button" onClick={() => {closeContext();chooseContextFile();}}>
+            <Plus size={15}/>Создать файл
+          </button>}
+        </section>
         <section>
           <h3>Репозиторий</h3>
           <WithData query={repositories}>{(items) => items.length ? items.map((item) => <div className="assistant-source" key={item.id}>
@@ -242,6 +314,14 @@ export function Assistant({ project, revision, configured, done }: {
         </section>
       </div>
     </aside>
+    {fileId && <Dialog title={file.data?.filename ?? "Файл контекста"} close={() => {window.location.hash = "#assistant";}}>
+      <div className="form"><WithData query={file}>{(item) => <>
+        <pre className="source-view context-file-body">{item.content}</pre>
+        <div className="form-actions"><a className="button secondary" href={route + "/assistant/context/" + item.id + "/download"}>
+          <ArrowDownToLine size={17}/>Скачать
+        </a></div>
+      </>}</WithData></div>
+    </Dialog>}
   </div>;
 }
 

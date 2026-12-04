@@ -158,14 +158,14 @@ pub fn looks_sensitive(input: &str) -> bool {
     .any(|marker| input.contains(marker))
 }
 
-pub async fn live<T: DeserializeOwned>(
-    app: &App,
+async fn request<'a>(
+    app: &'a App,
     project: Uuid,
-    job: Uuid,
-    prompt_id: &str,
     prompt: &str,
     input: &Value,
-) -> std::result::Result<T, Failure> {
+    streaming: bool,
+    max_tokens: u16,
+) -> std::result::Result<(reqwest::Response, &'a str, String), Failure> {
     let input = serde_json::to_string(input).map_err(|_| Failure::invalid())?;
     if input.len() > MAX_PAYLOAD_BYTES {
         return Err(Failure::permanent(
@@ -203,13 +203,22 @@ pub async fn live<T: DeserializeOwned>(
             "Исчерпан дневной лимит DeepSeek или AI-обработка выключена.",
         ));
     }
-    let mut response = app
+    let hash = sha(input.as_bytes());
+    let mut payload = json!({
+        "model":model,"max_tokens":max_tokens,"response_format":{"type":"json_object"},
+        "messages":[{"role":"system","content":prompt},{"role":"user","content":input}]
+    });
+    let mut request = app
         .http
         .post(app.config.llm_endpoint.clone())
-        .bearer_auth(key)
-        .json(&json!({"model":model,"max_tokens":2400,
-            "response_format":{"type":"json_object"},
-            "messages":[{"role":"system","content":prompt},{"role":"user","content":input}]}))
+        .bearer_auth(key);
+    if streaming {
+        payload["stream"] = json!(true);
+        payload["thinking"] = json!({"type":"disabled"});
+        request = request.timeout(std::time::Duration::from_secs(50));
+    }
+    let response = request
+        .json(&payload)
         .send()
         .await
         .map_err(|_| Failure::retry("Не удалось связаться с DeepSeek. Повтор запланирован."))?;
@@ -235,6 +244,37 @@ pub async fn live<T: DeserializeOwned>(
             "DeepSeek отклонил запрос. Проверьте ключ, модель и баланс.",
         ));
     }
+    Ok((response, model, hash))
+}
+
+async fn record_run(
+    app: &App,
+    job: Uuid,
+    model: &str,
+    prompt_id: &str,
+    input_hash: String,
+    usage: Value,
+) -> std::result::Result<(), Failure> {
+    let usage = json!({
+        "prompt_tokens":usage["prompt_tokens"].as_u64(),
+        "completion_tokens":usage["completion_tokens"].as_u64(),
+        "total_tokens":usage["total_tokens"].as_u64(),
+    });
+    sqlx::query("INSERT INTO ai_runs(id,job_id,model,prompt_version,input_hash,usage) VALUES($1,$2,$3,$4,$5,$6)")
+        .bind(Uuid::new_v4()).bind(job).bind(model).bind(prompt_id).bind(input_hash).bind(usage)
+        .execute(&app.db).await?;
+    Ok(())
+}
+
+pub async fn live<T: DeserializeOwned>(
+    app: &App,
+    project: Uuid,
+    job: Uuid,
+    prompt_id: &str,
+    prompt: &str,
+    input: &Value,
+) -> std::result::Result<T, Failure> {
+    let (mut response, model, hash) = request(app, project, prompt, input, false, 2400).await?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -247,14 +287,7 @@ pub async fn live<T: DeserializeOwned>(
         bytes.extend(chunk);
     }
     let result: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::invalid())?;
-    let usage = json!({
-        "prompt_tokens":result["usage"]["prompt_tokens"].as_u64(),
-        "completion_tokens":result["usage"]["completion_tokens"].as_u64(),
-        "total_tokens":result["usage"]["total_tokens"].as_u64(),
-    });
-    sqlx::query("INSERT INTO ai_runs(id,job_id,model,prompt_version,input_hash,usage) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(Uuid::new_v4()).bind(job).bind(model).bind(prompt_id).bind(sha(input.as_bytes())).bind(usage)
-        .execute(&app.db).await?;
+    record_run(app, job, model, prompt_id, hash, result["usage"].clone()).await?;
     let choice = &result["choices"][0];
     if choice["finish_reason"] == "length" {
         return Err(Failure::invalid());
@@ -263,6 +296,32 @@ pub async fn live<T: DeserializeOwned>(
         .as_str()
         .ok_or_else(Failure::invalid)?;
     serde_json::from_str(content).map_err(|_| Failure::invalid())
+}
+
+pub struct StreamingPrompt<'a> {
+    pub id: &'a str,
+    pub text: &'a str,
+    pub max_tokens: u16,
+}
+
+pub async fn live_stream<T, F, Fut>(
+    app: &App,
+    project: Uuid,
+    job: Uuid,
+    prompt: StreamingPrompt<'_>,
+    input: &Value,
+    publish: F,
+) -> std::result::Result<T, Failure>
+where
+    T: DeserializeOwned,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), Failure>>,
+{
+    let (response, model, hash) =
+        request(app, project, prompt.text, input, true, prompt.max_tokens).await?;
+    let (content, usage) = crate::deepseek_stream::read(response, publish).await?;
+    record_run(app, job, model, prompt.id, hash, usage).await?;
+    serde_json::from_str(&content).map_err(|_| Failure::invalid())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

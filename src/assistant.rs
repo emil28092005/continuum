@@ -1,11 +1,14 @@
-use std::time::Duration;
+use std::{convert::Infallible, sync::LazyLock, time::Duration};
 
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::sse::{Event, KeepAlive, Sse},
     routing::get,
 };
+use futures_util::{Stream, StreamExt, stream};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -14,20 +17,29 @@ use uuid::Uuid;
 use crate::{
     ApiError, App, Result,
     auth::Session,
-    git,
-    intelligence::{self, Failure},
+    context_bank, git,
+    intelligence::{self, Failure, StreamingPrompt},
     sources::{self, Source},
     validate_text, worker,
     workspace::{Project, Role},
 };
 
-const PROMPT: &str = include_str!("../prompts/answer-v1.txt");
+const PROMPT: &str = include_str!("../prompts/answer-v2.txt");
+static CONTEXT_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?iu)^(?:пожалуйста[, ]+|please +)?(?:(?:создай|сделай|собери|подготовь|сохрани)\s+(?:(?:новый|новую)\s+)?(?:контекст(?:ный\s+(?:файл|артефакт))?|(?:файл|артефакт)(?:\s+контекста)?)|(?:create|write|generate|save)\s+(?:(?:a|the)\s+)?(?:context\s+)?(?:file|artifact))(?:[^\p{L}\p{N}_]|$)",
+).expect("static context command")
+});
 
 pub fn routes() -> Router<App> {
     Router::new()
         .route(
             "/projects/{project}/assistant/turns",
             get(history).post(ask),
+        )
+        .route(
+            "/projects/{project}/assistant/turns/{turn}/stream",
+            get(turn_stream),
         )
         .route(
             "/projects/{project}/assistant/capabilities",
@@ -46,18 +58,85 @@ async fn history(
         "SELECT to_jsonb(o) FROM (
            SELECT * FROM (
              SELECT t.id,t.question,t.file_path,t.answer,t.citations,t.created_at,j.status,j.last_error,
+                    CASE WHEN p.ai_enabled AND j.status='running' AND j.lease_until>now()
+                         AND j.lease_token=t.preview_lease THEN t.preview END AS preview,
+                    CASE WHEN f.id IS NOT NULL THEN jsonb_build_object('id',f.id,'filename',f.filename) END AS context_file,
                     NULL::jsonb AS draft,NULL::integer AS revision,NULL::uuid AS task_id
              FROM assistant_turns t JOIN jobs j ON j.kind='answer' AND j.input_id=t.id
+             JOIN projects p ON p.id=t.project_id
+             LEFT JOIN assistant_context_files f ON f.id=t.id AND f.project_id=t.project_id
              WHERE t.project_id=$1 AND t.user_id=$2
              UNION ALL
              SELECT d.id,d.message,NULL,NULL,'[]'::jsonb,d.created_at,coalesce(j.status,'succeeded'),j.last_error,
-                    d.content,d.revision,d.task_id
+                    NULL,NULL,d.content,d.revision,d.task_id
              FROM task_drafts d LEFT JOIN jobs j ON j.kind='task_draft' AND j.input_id=d.id
              WHERE d.project_id=$1 AND d.user_id=$2
            ) chat ORDER BY created_at DESC,id DESC LIMIT 50
          ) o ORDER BY o.created_at,o.id",
     ).bind(project).bind(session.id).fetch_all(&mut *db).await?;
     Ok(Json(turns))
+}
+
+async fn turn_state(app: &App, session: &Session, project: Uuid, turn: Uuid) -> Result<Value> {
+    let mut db = app.db.begin().await?;
+    session.active(&mut db).await?;
+    let access = Project::access(&mut db, project, session.id, Role::Viewer).await?;
+    let state = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id',t.id,'answer',t.answer,'citations',t.citations,
+            'status',j.status,'last_error',j.last_error,'preview',
+              CASE WHEN $4 AND j.status='running' AND j.lease_until>now()
+                   AND j.lease_token=t.preview_lease THEN t.preview END,
+            'context_file',CASE WHEN f.id IS NOT NULL THEN jsonb_build_object('id',f.id,'filename',f.filename) END)
+         FROM assistant_turns t JOIN jobs j ON j.kind='answer' AND j.input_id=t.id
+         LEFT JOIN assistant_context_files f ON f.id=t.id AND f.project_id=t.project_id
+         WHERE t.project_id=$1 AND t.user_id=$2 AND t.id=$3",
+    )
+    .bind(project).bind(session.id).bind(turn).bind(access.ai_enabled)
+    .fetch_one(&mut *db).await?;
+    db.commit().await?;
+    Ok(state)
+}
+
+async fn turn_stream(
+    State(app): State<App>,
+    Path((project, turn)): Path<(Uuid, Uuid)>,
+    session: Session,
+) -> Result<(
+    HeaderMap,
+    Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>,
+)> {
+    let initial = turn_state(&app, &session, project, turn).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let updates = stream::unfold(
+        (app, session, Some(initial), None),
+        move |(app, session, first, last): (_, _, _, Option<Value>)| async move {
+            if last.as_ref().is_some_and(|state| {
+                matches!(state["status"].as_str(), Some("succeeded" | "failed"))
+            }) {
+                return None;
+            }
+            let next = match first {
+                Some(initial) => initial,
+                None => loop {
+                    tokio::time::sleep(Duration::from_millis(240)).await;
+                    if tokio::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    let state = turn_state(&app, &session, project, turn).await.ok()?;
+                    if last.as_ref() != Some(&state) {
+                        break state;
+                    }
+                },
+            };
+            Some((
+                Ok(Event::default().data(next.to_string())),
+                (app, session, None, Some(next)),
+            ))
+        },
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok((headers, Sse::new(updates).keep_alive(KeepAlive::default())))
 }
 
 async fn capabilities(
@@ -95,6 +174,9 @@ async fn describe(
         lines.push("С вашей ролью доступны чтение проекта и вопросы ассистенту.");
     } else {
         lines.push("Из сообщения можно подготовить черновик задачи. Участник проверяет поля и сам нажимает «Сохранить задачу».");
+        lines.push(
+            "По просьбе участника создаю текстовый файл и сохраняю его в банке контекста проекта.",
+        );
     }
     if matches!(access.role.as_str(), "admin" | "owner") {
         lines.push("Настройки GitHub находятся в «Обзор проекта → Git». Приглашения доступны в разделе «Команда» из меню проекта.");
@@ -110,6 +192,8 @@ struct Question {
     question: String,
     repository_id: Option<Uuid>,
     file_path: Option<String>,
+    #[serde(default)]
+    create_context: bool,
 }
 
 async fn ask(
@@ -119,6 +203,7 @@ async fn ask(
     Json(body): Json<Question>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let question = validate_text(&body.question, 1200, "Вопрос")?;
+    let create_context = body.create_context || CONTEXT_REQUEST.is_match(&question);
     let file = body
         .file_path
         .as_deref()
@@ -128,7 +213,12 @@ async fn ask(
         return Err(ApiError::bad("Для файла укажите репозиторий и путь."));
     }
     let mut tx = app.db.begin().await?;
-    let access = Project::access(&mut tx, project, session.id, Role::Viewer).await?;
+    let role = if create_context {
+        Role::Member
+    } else {
+        Role::Viewer
+    };
+    let access = Project::access(&mut tx, project, session.id, role).await?;
     Project::lock(&mut tx, project).await?;
     if !access.ai_enabled || !app.config.llm_ready() {
         return Err(ApiError::conflict(
@@ -150,8 +240,8 @@ async fn ask(
         return Err(ApiError::conflict("Дождитесь ответа на предыдущий вопрос."));
     }
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO assistant_turns(id,project_id,user_id,question,repository_id,file_path) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(id).bind(project).bind(session.id).bind(question).bind(body.repository_id).bind(file)
+    sqlx::query("INSERT INTO assistant_turns(id,project_id,user_id,question,repository_id,file_path,create_context) VALUES($1,$2,$3,$4,$5,$6,$7)")
+        .bind(id).bind(project).bind(session.id).bind(question).bind(body.repository_id).bind(file).bind(create_context)
         .execute(&mut *tx).await?;
     worker::enqueue(&mut tx, project, "answer", id).await?;
     tx.commit().await?;
@@ -176,6 +266,7 @@ struct Quote {
 pub struct Answer {
     pub text: String,
     pub citations: Value,
+    pub file: Option<(Uuid, context_bank::File)>,
 }
 
 fn combine(reply: Reply, items: &[Source]) -> std::result::Result<Answer, Failure> {
@@ -204,6 +295,7 @@ fn combine(reply: Reply, items: &[Source]) -> std::result::Result<Answer, Failur
     Ok(Answer {
         text: reply.answer,
         citations: json!(citations),
+        file: None,
     })
 }
 
@@ -238,6 +330,23 @@ async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
         return Vec::new();
     };
     drop(db);
+    if asks_project_log(question) {
+        let candidates = repos
+            .iter()
+            .filter_map(|repo| repo["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()))
+            .take(4);
+        let scan = async {
+            let logs =
+                stream::iter(candidates.map(|repo| git::project_log(app, project, repo, question)))
+                    .buffered(4)
+                    .filter_map(std::future::ready);
+            futures_util::pin_mut!(logs);
+            logs.next().await.into_iter().collect()
+        };
+        return tokio::time::timeout(Duration::from_secs(8), scan)
+            .await
+            .unwrap_or_default();
+    }
     let Some(repo) = repos.first() else {
         return Vec::new();
     };
@@ -251,13 +360,19 @@ async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
     let head = repo["head"]
         .as_str()
         .unwrap_or("Ветка ещё не наблюдалась через push.");
-    let mut result = vec![Source {
-        kind: "repository".into(),
-        title: repo["full_name"].as_str().unwrap_or("GitHub").into(),
-        href: "#overview/git".into(),
-        text: format!("Ветка {branch}. Наблюдаемый SHA: {head}"),
-        truncated: false,
-    }];
+    let mut result = Vec::new();
+    if question.contains("ветк")
+        || question.to_lowercase().contains("branch")
+        || question.contains("SHA")
+    {
+        result.push(Source {
+            kind: "repository".into(),
+            title: repo["full_name"].as_str().unwrap_or("GitHub").into(),
+            href: "#overview/git".into(),
+            text: format!("Ветка {branch}. Наблюдаемый SHA: {head}"),
+            truncated: false,
+        });
+    }
     let root = async {
         if let Some(path) = likely_path(question) {
             return git::repository_file(app, project, id, path).await.ok();
@@ -275,17 +390,120 @@ async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
     result
 }
 
+fn asks_project_log(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    let words = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    words.contains(&"projectlog")
+        || words.windows(2).any(|pair| {
+            pair == ["project", "log"]
+                || (pair[0].starts_with("журнал") && pair[1].starts_with("проект"))
+        })
+}
+
+fn shorten_sources(items: &mut Vec<Source>, question: &str) {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\|\s*(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}:\d{2})")
+            .expect("static project log date")
+    });
+    let terms = sources::keywords(question);
+    let mut remaining = 21_000usize;
+    for source in items.iter_mut() {
+        if source.kind == "project_log" && source.text.chars().count() > 5900 {
+            let mut dated = source
+                .text
+                .lines()
+                .filter_map(|line| {
+                    let date = DATE.captures(line)?;
+                    let lower = line.to_lowercase();
+                    let relevance = terms
+                        .iter()
+                        .filter(|term| lower.contains(term.as_str()))
+                        .count();
+                    Some((
+                        relevance,
+                        format!("{}{}{}{}", &date[3], &date[2], &date[1], &date[4]),
+                        line,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if !dated.is_empty() {
+                dated.sort_unstable_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+                let header = source.text.lines().take(3).collect::<Vec<_>>().join("\n");
+                let lines = dated
+                    .into_iter()
+                    .take(14)
+                    .map(|(_, _, line)| line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                source.text = format!("{header}\n\n…\n\n{lines}");
+                source.truncated = true;
+            }
+        }
+        let limit = match source.kind.as_str() {
+            "project_log" => 5900,
+            "repository_file" | "context_file" => 2600,
+            _ => 1150,
+        };
+        let mut end = 0;
+        for (offset, ch) in source.text.char_indices().take(limit) {
+            let next = offset + ch.len_utf8();
+            if next > remaining {
+                break;
+            }
+            end = next;
+        }
+        source.truncated |= source.text.len() > end;
+        source.text.truncate(end);
+        remaining -= end;
+    }
+    items.retain(|source| !source.text.trim().is_empty());
+}
+
+async fn publish_preview(
+    app: &App,
+    job: Uuid,
+    lease: Uuid,
+    turn: Uuid,
+    preview: String,
+) -> std::result::Result<(), Failure> {
+    let updated = sqlx::query(
+        "UPDATE assistant_turns t SET preview=$4,preview_lease=$2
+         FROM jobs j JOIN projects p ON p.id=j.project_id
+         WHERE j.id=$1 AND j.lease_token=$2 AND j.lease_until>now() AND j.status='running'
+           AND p.ai_enabled AND j.input_id=t.id AND t.project_id=p.id AND t.id=$3",
+    )
+    .bind(job)
+    .bind(lease)
+    .bind(turn)
+    .bind(preview)
+    .execute(&app.db)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Failure::permanent("Этот поток ответа больше не активен."));
+    }
+    Ok(())
+}
+
 pub async fn answer(
     app: &App,
     project: Uuid,
     job: Uuid,
+    lease: Uuid,
     turn: Uuid,
 ) -> std::result::Result<Answer, Failure> {
     let mut db = app.db.acquire().await?;
-    let (user,question,repo,path)=sqlx::query_as::<_,(Uuid,String,Option<Uuid>,Option<String>)>(
-        "SELECT user_id,question,repository_id,file_path FROM assistant_turns WHERE project_id=$1 AND id=$2",
+    let (user,question,repo,path,create_context)=sqlx::query_as::<_,(Uuid,String,Option<Uuid>,Option<String>,bool)>(
+        "SELECT user_id,question,repository_id,file_path,create_context FROM assistant_turns WHERE project_id=$1 AND id=$2",
     ).bind(project).bind(turn).fetch_one(&mut *db).await?;
-    let access = Project::access(&mut db, project, user, Role::Viewer)
+    let role = if create_context {
+        Role::Member
+    } else {
+        Role::Viewer
+    };
+    let access = Project::access(&mut db, project, user, role)
         .await
         .map_err(|_| Failure::permanent("Доступ к проекту истёк."))?;
     if !access.ai_enabled {
@@ -301,13 +519,17 @@ pub async fn answer(
         sources::search(&mut db, project, &question, 7).await
     }
     .map_err(|_| Failure::storage())?;
-    let prior=sqlx::query_scalar::<_,Value>(
+    let prior = if create_context {
+        Vec::new()
+    } else {
+        sqlx::query_scalar::<_,Value>(
         "SELECT jsonb_build_object('question',left(previous.question,350),'answer',left(previous.answer,550))
          FROM assistant_turns previous JOIN assistant_turns current ON current.id=$3
-         WHERE previous.project_id=$1 AND previous.user_id=$2 AND previous.answer IS NOT NULL
+         WHERE previous.project_id=$1 AND previous.user_id=$2 AND previous.answer IS NOT NULL AND NOT previous.create_context
            AND (previous.created_at,previous.id)<(current.created_at,current.id)
          ORDER BY previous.created_at DESC,previous.id DESC LIMIT 2",
-    ).bind(project).bind(user).bind(turn).fetch_all(&mut *db).await?;
+    ).bind(project).bind(user).bind(turn).fetch_all(&mut *db).await?
+    };
     let description = describe(&mut db, app, &access).await?;
     drop(db);
     if let Some((repo, path)) = repo.zip(path) {
@@ -315,25 +537,29 @@ pub async fn answer(
             .map_err(|_|Failure::permanent("Не удалось прочитать выбранный файл GitHub. Проверьте путь и доступ к репозиторию."))?;
         items.insert(0, file);
     } else {
-        items.extend(git_source(app, project, &question).await);
+        let mut git = git_source(app, project, &question).await;
+        if git.iter().any(|source| source.kind == "project_log") {
+            items.retain(|source| source.kind != "commit");
+            git.append(&mut items);
+            items = git;
+        } else {
+            items.extend(git);
+        }
     }
     items.retain(|item| !intelligence::looks_sensitive(&item.text));
-    items.push(Source {
+    let capabilities = Source {
         kind: "assistant_capabilities".into(),
         title: "Возможности ассистента в этом проекте".into(),
         href: "#assistant".into(),
         text: description,
         truncated: false,
-    });
-    for source in &mut items {
-        let limit = if source.kind == "repository_file" {
-            2400
-        } else {
-            1150
-        };
-        source.truncated |= source.text.chars().count() > limit;
-        source.text = source.text.chars().take(limit).collect();
+    };
+    if query.contains("возможност") || query.contains("what can you") {
+        items.insert(0, capabilities);
+    } else {
+        items.push(capabilities);
     }
+    shorten_sources(&mut items, &question);
     let excerpt: Vec<_> = items
         .iter()
         .enumerate()
@@ -343,13 +569,39 @@ pub async fn answer(
             })
         })
         .collect();
-    let response: Reply = intelligence::live(
+    let input = json!({"question":question,"sources":excerpt,"recent_turns":prior,"create_context":create_context});
+    let publish = |text| publish_preview(app, job, lease, turn, text);
+    if create_context {
+        let file: context_bank::File = intelligence::live_stream(
+            app,
+            project,
+            job,
+            StreamingPrompt {
+                id: "context-file-v1",
+                text: context_bank::PROMPT,
+                max_tokens: 5500,
+            },
+            &input,
+            publish,
+        )
+        .await?;
+        return Ok(Answer {
+            text: "Файл сохранён в банке контекста.".into(),
+            citations: json!([]),
+            file: Some((user, file.validate()?)),
+        });
+    }
+    let response: Reply = intelligence::live_stream(
         app,
         project,
         job,
-        "answer-v1",
-        PROMPT,
-        &json!({"question":question,"sources":excerpt,"recent_turns":prior}),
+        StreamingPrompt {
+            id: "answer-v2",
+            text: PROMPT,
+            max_tokens: 2400,
+        },
+        &input,
+        publish,
     )
     .await?;
     combine(response, &items)

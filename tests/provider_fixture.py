@@ -102,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
                     "acceptance": "После загрузки продолжается предыдущая реплика.",
                     "question": None if details else "Как воспроизвести сбой?",
                 }
+            elif context.get("create_context"):
+                result = {"answer": '{\n  "notes": "aurora-banking-marker"\n}', "filename": "notes.json"}
             elif "sources" in context:
                 calls["answers"] = calls.get("answers", 0) + 1
                 self_question = "возможности" in context["question"].lower()
@@ -126,8 +128,26 @@ class Handler(BaseHTTPRequestHandler):
                     {"key": evidence["new"]["key"], "kind": "modified", "summary": "Число изменилось.",
                      "old_quote": before, "new_quote": evidence["new"]["quote"]}
                 ]}
-            self.send_json(200, {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
-                                 "usage": {"prompt_tokens": 72, "completion_tokens": 45, "total_tokens": 117}})
+            usage = {"prompt_tokens": 72, "completion_tokens": 45, "total_tokens": 117}
+            if payload.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                content = json.dumps(result, ensure_ascii=False)
+                try:
+                    self.wfile.write(b": keep-alive\r\n\r\n")
+                    for part in (content[:23], content[23:]):
+                        frame = json.dumps({"choices": [{"delta": {"content": part}, "finish_reason": None}]}, ensure_ascii=False)
+                        self.wfile.write(f"data: {frame}\r\n\r\n".encode())
+                        self.wfile.flush()
+                        time.sleep(0.48)
+                    final = json.dumps({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage})
+                    self.wfile.write(f"data: {final}\n\ndata: [DONE]\n\n".encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            else:
+                self.send_json(200, {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(result)}}],
+                                     "usage": usage})
         else:
             self.send_json(404, {})
 
