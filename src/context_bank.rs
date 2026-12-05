@@ -93,15 +93,23 @@ async fn list(
 async fn get_file(app: &App, project: Uuid, id: Uuid, user: Uuid) -> Result<(String, String)> {
     let mut db = app.db.begin().await?;
     Project::access(&mut db, project, user, Role::Viewer).await?;
-    let file = sqlx::query_as(
+    let file = load(&mut db, project, id).await?;
+    db.commit().await?;
+    Ok(file)
+}
+
+pub(crate) async fn load(
+    db: &mut PgConnection,
+    project: Uuid,
+    id: Uuid,
+) -> Result<(String, String)> {
+    Ok(sqlx::query_as(
         "SELECT filename,content FROM assistant_context_files WHERE project_id=$1 AND id=$2",
     )
     .bind(project)
     .bind(id)
-    .fetch_one(&mut *db)
-    .await?;
-    db.commit().await?;
-    Ok(file)
+    .fetch_one(db)
+    .await?)
 }
 
 async fn read(

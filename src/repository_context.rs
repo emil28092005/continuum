@@ -8,7 +8,8 @@ use serde::Serialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::{Result, git, source_index, sources::Source};
+use crate::{ApiError, Result, git, source_index, sources};
+use sources::Source;
 
 const FILE_CONTEXT: usize = 6800;
 
@@ -27,7 +28,20 @@ struct Hit {
     branch: String,
     path: String,
     first_line: i32,
+    last_line: i32,
     score: f32,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchHit {
+    #[serde(flatten)]
+    source: Source,
+    repository_id: Uuid,
+    branch: String,
+    commit_sha: String,
+    path: String,
+    start_line: usize,
+    end_line: usize,
 }
 
 #[derive(sqlx::FromRow)]
@@ -80,35 +94,144 @@ pub(crate) fn overview_question(question: &str) -> bool {
     .any(|clue| lower.contains(clue))
 }
 
-async fn matches(db: &mut PgConnection, branches: &[Branch], terms: String) -> Result<Vec<Hit>> {
-    if terms.is_empty() {
+async fn matches(
+    db: &mut PgConnection,
+    branches: &[Branch],
+    terms: String,
+    exact_path: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Vec<Hit>> {
+    if branches.is_empty() || (terms.is_empty() && exact_path.is_none()) {
         return Ok(Vec::new());
     }
     Ok(sqlx::query_as(
         "WITH scope AS (SELECT DISTINCT repository_id,branch FROM jsonb_to_recordset($1)
             AS s(repository_id uuid,branch text)),
-         terms AS (SELECT to_tsquery('pg_catalog.english',$2) || to_tsquery('pg_catalog.russian',$2) AS query),
+         terms AS (SELECT CASE WHEN $2='' THEN ''::tsquery
+            ELSE to_tsquery('pg_catalog.english',$2) || to_tsquery('pg_catalog.russian',$2) END AS query),
          body AS (
-            SELECT DISTINCT ON (c.repository_id,c.sha) c.repository_id,c.sha,c.first_line,
+            SELECT DISTINCT ON (c.repository_id,c.sha) c.repository_id,c.sha,c.first_line,c.last_line,
               ts_rank(c.search,terms.query,32) AS score
             FROM repository_code_chunks c CROSS JOIN terms
             WHERE c.repository_id IN (SELECT repository_id FROM scope) AND c.search @@ terms.query
             ORDER BY c.repository_id,c.sha,score DESC,c.ordinal
          ), hits AS (
             SELECT p.repository_id,p.branch,p.path,coalesce(body.first_line,1) AS first_line,
+              coalesce(body.last_line,15) AS last_line,
               (CASE WHEN p.path ~* '\\.(asset|unity|mat|prefab)$' THEN 0.65
                      WHEN p.path ~* '(^|/)(tests?|specs?)/' THEN 0.82 ELSE 1 END
-              * (1.8*ts_rank(p.search,terms.query,32)+coalesce(body.score,0)))::real AS score
+              * (1.8*ts_rank(p.search,terms.query,32)+coalesce(body.score,0)) + path_match.score)::real AS score
             FROM scope s JOIN repository_code_paths p USING(repository_id,branch)
             JOIN repository_code_blobs b USING(repository_id,sha) CROSS JOIN terms
+            CROSS JOIN LATERAL (SELECT CASE WHEN lower(p.path)=lower($3) THEN 6
+                WHEN lower(right(p.path,length($3)+1))='/' || lower($3) THEN 5 ELSE 0 END AS score) path_match
             LEFT JOIN body ON body.repository_id=p.repository_id AND body.sha=p.sha
-            WHERE b.content IS NOT NULL AND (p.search @@ terms.query OR body.sha IS NOT NULL)
+            WHERE b.content IS NOT NULL AND (p.search @@ terms.query OR body.sha IS NOT NULL OR path_match.score>0)
          ), ranked AS (
             SELECT *,row_number() OVER (PARTITION BY repository_id,branch ORDER BY score DESC,path) AS hit
             FROM hits
          )
-         SELECT repository_id,branch,path,first_line,score FROM ranked WHERE hit<=5 ORDER BY score DESC,path",
-    ).bind(sqlx::types::Json(branches)).bind(terms).fetch_all(db).await?)
+         SELECT repository_id,branch,path,first_line,last_line,score FROM ranked WHERE hit<=5
+         ORDER BY score DESC,path,repository_id,branch LIMIT $4",
+    ).bind(sqlx::types::Json(branches)).bind(terms).bind(exact_path).bind(limit).fetch_all(db).await?)
+}
+
+pub(crate) async fn search_mcp(
+    db: &PgPool,
+    project: Uuid,
+    query: &str,
+    repository: Option<Uuid>,
+    branch: Option<&str>,
+) -> Result<Vec<SearchHit>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let mut scope = branches(&mut tx, project).await?;
+    scope.retain(|item| {
+        repository.is_none_or(|id| id == item.repository_id)
+            && branch.is_none_or(|name| name == item.branch)
+    });
+    let hits = matches(
+        &mut tx,
+        &scope,
+        source_index::query_terms(query),
+        Some(query.trim_matches('`')),
+        Some(5),
+    )
+    .await?;
+    let mut results = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let branch = scope
+            .iter()
+            .find(|item| item.repository_id == hit.repository_id && item.branch == hit.branch)
+            .ok_or_else(ApiError::missing)?;
+        let file = files(&mut tx, branch, &[&hit.path])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(ApiError::missing)?;
+        let start = hit.first_line as usize;
+        let text = sources::line_range(&file.content, start, Some(hit.last_line as usize))
+            .ok_or_else(ApiError::missing)?;
+        let snippet: String = text.chars().take(2400).collect();
+        let end = start + snippet.lines().count().saturating_sub(1);
+        let mut url = href(branch, Some(&file.path));
+        url.set_fragment(Some(&format!("L{start}-L{end}")));
+        results.push(SearchHit {
+            source: Source {
+                kind: "repository_code".into(),
+                title: format!("{}:{start}–{end} · {}", file.path, scope_title(branch)),
+                href: url.into(),
+                truncated: snippet.len() < file.content.len(),
+                text: snippet,
+            },
+            repository_id: branch.repository_id,
+            branch: branch.branch.clone(),
+            commit_sha: branch.head.clone(),
+            path: file.path,
+            start_line: start,
+            end_line: end,
+        });
+    }
+    tx.commit().await?;
+    Ok(results)
+}
+
+pub(crate) async fn pinned_file(
+    db: &PgPool,
+    project: Uuid,
+    repository: Uuid,
+    commit: &str,
+    path: &str,
+) -> Result<Option<(String, String)>> {
+    let (allowed, blob, content) = sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
+        "WITH tracked AS (
+            SELECT b.branch,b.head FROM repository_code_branches b JOIN repositories r ON r.id=b.repository_id
+            LEFT JOIN repository_branches observed ON observed.repository_id=b.repository_id AND observed.name=b.branch
+            WHERE r.project_id=$1 AND r.id=$2 AND (r.track_all OR r.branch=b.branch)
+                AND observed.deleted IS DISTINCT FROM true
+         ), found AS (
+            SELECT p.sha,b.content FROM tracked t JOIN repository_code_paths p USING(branch)
+            JOIN repository_code_blobs b USING(repository_id,sha)
+            WHERE t.head=$3 AND p.repository_id=$2 AND p.path=$4 AND b.content IS NOT NULL LIMIT 1
+         )
+         SELECT EXISTS(SELECT 1 FROM tracked WHERE head=$3 UNION ALL
+            SELECT 1 FROM project_context_changes c JOIN tracked t ON t.branch=c.details->>'branch'
+            WHERE c.project_id=$1 AND c.kind='branch.indexed' AND c.details->>'repository_id'=$2::uuid::text
+              AND c.details->>'commit_sha'=$3),
+            (SELECT sha FROM found),(SELECT content FROM found)",
+    )
+    .bind(project)
+    .bind(repository)
+    .bind(commit)
+    .bind(path)
+    .fetch_one(db)
+    .await?;
+    if !allowed {
+        return Err(ApiError::missing());
+    }
+    Ok(blob.zip(content))
 }
 
 pub(crate) async fn search(
@@ -142,7 +265,14 @@ pub(crate) async fn search(
         .fold(query.to_owned(), |query, branch| {
             query.replace(&branch.branch, " ")
         });
-    let hits = matches(&mut tx, &scope, source_index::query_terms(&query)).await?;
+    let hits = matches(
+        &mut tx,
+        &scope,
+        source_index::query_terms(&query),
+        None,
+        None,
+    )
+    .await?;
     if hits.is_empty() && !include_overview && named.is_empty() {
         return Ok(Vec::new());
     }

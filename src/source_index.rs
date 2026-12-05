@@ -20,7 +20,7 @@ use crate::{
 
 type IndexResult<T> = std::result::Result<T, Failure>;
 
-const MAX_FILE_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILES: usize = 3000;
 const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;

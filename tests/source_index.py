@@ -5,8 +5,9 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from assistant_smoke import mcp_result, rpc
 from git_branches import push, send
 from smoke import Client, wait_for
 
@@ -23,7 +24,7 @@ internal void ReleasePendingBuilders()
 {
     crewReservation.Cancel();
 }
-"""
+""" + "// neutral boilerplate\n" * 6100
 NEXT_CODE = """
 internal void ReorderIncubationQueue()
 {
@@ -97,6 +98,10 @@ class GitHub(BaseHTTPRequestHandler):
                     "content": base64.encodebytes(blob).decode()}
         elif request.path == root + "/contents":
             data = []
+        elif request.path == root + "/contents/" + FIRST_PATH and parse_qs(request.query) == {"ref": [FIRST]}:
+            blob = FIRST_CODE.encode()
+            data = {"type": "file", "sha": FIRST_BLOB, "size": len(blob), "encoding": "base64",
+                    "content": base64.b64encode(blob).decode()}
         else:
             self.send_error(404)
             return
@@ -154,6 +159,31 @@ def main():
             indexed(FIRST)
             branches = owner.call(repos + "/" + repo_id + "/branches")["items"]
             assert any(row["name"] == WORK_BRANCH and row.get("indexed_head") == WORK for row in branches), branches
+            token = owner.call(project + "/mcp-tokens", "POST", {"label": "Индекс"}, 201)["token"]
+
+            def tool(name, **args):
+                return mcp_result(token, name, args)
+
+            def read_match(match, **args):
+                fields = ("repository_id", "path", "commit_sha", "start_line", "end_line")
+                return tool("read_repository_file", **({field: match[field] for field in fields} | args))
+
+            matches = tool("search_project", query=LOG_PATH)
+            hit = matches[0]
+            assert (hit["kind"], hit["repository_id"], hit["branch"], hit["commit_sha"], hit["path"]) == (
+                "repository_code", repo_id, WORK_BRANCH, WORK, LOG_PATH), hit
+            assert "new lift rail" in hit["text"] and f"/blob/{WORK}/{LOG_PATH}#L" in hit["href"], hit
+            line = read_match(hit, start_line=3, end_line=3)["source"]
+            assert line["text"] == "The visual workstream installs a new lift rail.\n", line
+            assert line["href"].endswith(f"/blob/{WORK}/{LOG_PATH}#L3-L3"), line
+            hits = tool("search_project", query="AirDensity", repository_id=repo_id)
+            assert {row["branch"] for row in hits if row["kind"] == "repository_code"} == {"develop", WORK_BRANCH}, hits
+            hits = tool("search_project", query="ReleasePendingBuilders", repository_id=repo_id, branch="develop")
+            pinned = hits[0]
+            assert pinned["commit_sha"] == FIRST and "ReleasePendingBuilders" in pinned["text"], pinned
+            assert pinned["start_line"] > 1 and pinned["end_line"] >= 172, pinned
+            cursor = tool("get_changes_since")["next_cursor"]
+
             from_work = ask("How does the lift inspect the shaft rail?")
             assert any(f"/blob/{WORK}/{WORK_PATH}#L" in item["href"] for item in from_work), from_work
             named = ask("Explain InspectShaftRail in branch " + WORK_BRANCH)
@@ -183,8 +213,40 @@ def main():
             result = ask("How does the game reorder the incubation queue?")
             assert any(f"/blob/{NEXT}/{NEXT_PATH}#L" in item["href"] for item in result), result
             assert not any(FIRST_PATH in item["href"] for item in ask("How does it release pending builders?"))
-            owner.call(turns, "POST", {"question": "Создай контекстный файл notes.json"}, 202)
-            wait_for(owner, project + "/assistant/context", lambda files: bool(files))
+            assert "ReleasePendingBuilders" in read_match(pinned)["source"]["text"]
+            invalid = rpc(token, "tools/call", {"name": "read_repository_file", "arguments": {
+                "repository_id": repo_id, "path": FIRST_PATH, "commit_sha": LOG_BLOB}})
+            assert invalid["result"]["isError"], invalid
+
+            def create_notes(version):
+                file_id = owner.call(turns, "POST", {"question": f"Создай контекстный файл notes.json, {version}"}, 202)["id"]
+                wait_for(owner, project + "/assistant/context", lambda files: any(f["id"] == file_id for f in files))
+                return file_id
+
+            first_notes, newest_notes = create_notes("первая версия"), create_notes("вторая версия")
+            found = next(row for row in tool("search_project", query="notes.json") if row["kind"] == "context_file")
+            assert found["file_id"] == newest_notes, found
+            old_file = tool("read_context_file", file_id=first_notes, max_chars=10)
+            tail = tool("read_context_file", file_id=first_notes, offset=old_file["next_offset"])
+            assert old_file["file_id"] == first_notes and tail["next_offset"] is None, (old_file, tail)
+            assert old_file["text"] + tail["text"] == '{\n  "notes": "aurora-banking-marker, черновик"\n}'
+            assert tool("read_context_file", file_id=newest_notes)["text"] == '{\n  "notes": "aurora-banking-marker"\n}'
+            owner_space = space["id"]
+            foreign_id = owner.call(f"/api/v1/workspaces/{owner_space}/projects", "POST",
+                                    {"key": "EXTRA", "name": "Другой проект"}, 201)["id"]
+            foreign = owner.call(f"/api/v1/projects/{foreign_id}/mcp-tokens", "POST", {"label": "Изоляция"}, 201)["token"]
+            for name, args in [
+                ("read_context_file", {"file_id": first_notes}),
+                ("read_repository_file", {"repository_id": repo_id, "path": FIRST_PATH, "commit_sha": FIRST}),
+            ]:
+                blocked = rpc(foreign, "tools/call", {"name": name, "arguments": args})
+                assert blocked["result"]["isError"], blocked
+            assert not mcp_result(foreign, "search_project", {"query": LOG_PATH, "repository_id": repo_id})
+
+            changes = tool("get_changes_since", cursor=cursor)["items"]
+            assert any(row["kind"] == "branch.indexed" and row["details"]["commit_sha"] == NEXT for row in changes), changes
+            assert {row["details"]["file_id"] for row in changes if row["kind"] == "context_file.saved"} == {
+                first_notes, newest_notes}, changes
             combined = ask("Verify combined context for the incubation queue and aurora-banking-marker")
             assert {item["kind"] for item in combined} >= {"repository_code", "repository_overview", "task", "context_file", "document"}, combined
             assert any("/src/Atmosphere.cs#L" in item["href"] for item in combined), combined
@@ -196,10 +258,20 @@ def main():
             send(hook, event)
             wait_repo(lambda row: row.get("indexed_branch_count") == 1 and row.get("index_status") == "succeeded")
             assert not any(f"/blob/{WORK}/" in item["href"] for item in ask("Where is InspectShaftRail?"))
+            assert not tool("search_project", query=LOG_PATH, branch=WORK_BRANCH)
+            blocked = rpc(token, "tools/call", {"name": "read_repository_file", "arguments": {
+                "repository_id": repo_id, "path": LOG_PATH, "commit_sha": WORK}})
+            assert blocked["result"]["isError"], blocked
+            changes = tool("get_changes_since", cursor=cursor)["items"]
+            assert any(row["kind"] == "branch.deleted" and row["details"]["branch"] == WORK_BRANCH for row in changes), changes
+            owner.call(repos + "/" + repo_id, "PATCH", {"track_all": False, "branch": "develop"})
+            changes = tool("get_changes_since", cursor=cursor)["items"]
+            assert any(row["kind"] == "repository.tracking_changed" and row["details"]["repository_id"] == repo_id
+                       and not row["details"]["track_all"] for row in changes), changes
         finally:
             github.allow_update.set()
             github.shutdown()
-    print("PASS  coherent branch context, related files, unified sources, incremental snapshots, and project isolation")
+    print("PASS  branch index, pinned MCP reads, versioned context files, scoped changes, and grounded chat")
 
 
 if __name__ == "__main__":

@@ -306,6 +306,10 @@ async fn revoke(
     if target == Role::Owner || (target == Role::Admin && actor != Role::Owner) {
         return Err(ApiError::forbidden());
     }
+    sqlx::query("SELECT id FROM projects WHERE workspace_id=$1 ORDER BY id FOR UPDATE")
+        .bind(workspace)
+        .fetch_all(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE invitations i SET consumed_at=now() FROM users u
                  WHERE i.workspace_id=$1 AND u.id=$2 AND i.email=u.email AND i.consumed_at IS NULL",
@@ -349,6 +353,7 @@ async fn revoke_project(
 ) -> Result<StatusCode> {
     let mut tx = app.db.begin().await?;
     Project::access(&mut tx, project, session.id, Role::Admin).await?;
+    Project::lock(&mut tx, project).await?;
     sqlx::query(
         "UPDATE invitations i SET consumed_at=now() FROM users u
                  WHERE i.project_id=$1 AND u.id=$2 AND i.email=u.email AND i.consumed_at IS NULL",

@@ -106,7 +106,10 @@ class Handler(BaseHTTPRequestHandler):
                     "question": None if details else "Как воспроизвести сбой?",
                 }
             elif context.get("create_context"):
-                result = {"answer": '{\n  "notes": "aurora-banking-marker"\n}', "filename": "notes.json"}
+                note = "aurora-banking-marker"
+                if "первая версия" in context["question"].lower():
+                    note = "aurora-banking-marker, черновик"
+                result = {"answer": json.dumps({"notes": note}, ensure_ascii=False, indent=2), "filename": "notes.json"}
             elif "sources" in context:
                 calls["answers"] = calls.get("answers", 0) + 1
                 self_question = "возможности" in context["question"].lower()

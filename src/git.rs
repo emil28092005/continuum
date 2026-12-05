@@ -21,13 +21,15 @@ use crate::{
     auth::Session,
     event, git_import,
     intelligence::{self, Failure},
-    opt, sha, source_index,
+    opt, repository_context, sha, source_index,
     workspace::{Project, Role},
 };
 
 type Signature = Hmac<Sha256>;
 const MAX_WEBHOOK_BYTES: usize = 25 * 1024 * 1024;
 const MAX_PUSH_COMMITS: usize = 2048;
+const CONTENTS_RESPONSE_BYTES: usize = 320 * 1024;
+const DIRECT_FILE_BYTES: usize = 128 * 1024;
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 #[derive(Debug, sqlx::FromRow)]
@@ -946,7 +948,10 @@ pub async fn project_repositories(
 }
 
 pub fn file_path(path: &str, allow_empty: bool) -> Result<&str> {
-    let path = path.trim();
+    validate_file_path(path.trim(), allow_empty)
+}
+
+fn validate_file_path(path: &str, allow_empty: bool) -> Result<&str> {
     if path.is_empty() && allow_empty {
         return Ok(path);
     }
@@ -997,6 +1002,16 @@ async fn read_repository(app: &App, project: Uuid, id: Uuid) -> Result<Repo> {
 }
 
 async fn contents(app: &App, repo: &Repo, path: &str, reference: &str) -> Result<Value> {
+    contents_with_limit(app, repo, path, reference, CONTENTS_RESPONSE_BYTES).await
+}
+
+async fn contents_with_limit(
+    app: &App,
+    repo: &Repo,
+    path: &str,
+    reference: &str,
+    response_limit: usize,
+) -> Result<Value> {
     if app.config.sample && repo.full_name == crate::fixture::REPOSITORY {
         let snippet = "public void Build(Module module) {\n    crew.Reserve(2);\n    inventory.ConsumeAlloy(10);\n    scheduler.Schedule(module, GameHours(12));\n}";
         if path == "Game/Construction.cs" {
@@ -1039,7 +1054,7 @@ async fn contents(app: &App, repo: &Repo, path: &str, reference: &str) -> Result
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-        if bytes.len() + chunk.len() > 320 * 1024 {
+        if bytes.len() + chunk.len() > response_limit {
             return Err(ApiError::bad(
                 "Каталог слишком большой. Уточните путь внутри репозитория.",
             ));
@@ -1161,7 +1176,9 @@ async fn log_on_ref(
         }
     }
     let path = path?;
-    let mut source = read_text_source(app, repo, &path, reference).await.ok()?;
+    let mut source = read_text_source(app, repo, &path, reference, DIRECT_FILE_BYTES)
+        .await
+        .ok()?;
     source.title = format!("{path} · {} · {branch}", repo.full_name);
     source.kind = "project_log".into();
     Some(source)
@@ -1262,23 +1279,38 @@ pub async fn repository_file(
     repository: Uuid,
     path: &str,
 ) -> Result<crate::sources::Source> {
-    repository_file_at(app, project, repository, path, 0).await
+    let mut source = repository_file_source(app, project, repository, path, None).await?;
+    if let Some((end, _)) = source.text.char_indices().nth(6500) {
+        source.text.truncate(end);
+        source.truncated = true;
+    }
+    Ok(source)
 }
 
-pub async fn repository_file_at(
+pub(crate) async fn repository_file_source(
     app: &App,
     project: Uuid,
     repository: Uuid,
     path: &str,
-    offset: usize,
+    commit: Option<&str>,
 ) -> Result<crate::sources::Source> {
-    let path = file_path(path, false)?;
+    let validated = file_path(path, false)?;
     let repo = read_repository(app, project, repository).await?;
+    if let Some(commit) = commit {
+        let path = validate_file_path(path, false)?;
+        if !oid(commit) {
+            return Err(ApiError::bad("Укажите полный SHA коммита GitHub."));
+        }
+        let commit = commit.to_ascii_lowercase();
+        if let Some((blob, text)) =
+            repository_context::pinned_file(&app.db, project, repository, &commit, path).await?
+        {
+            return Ok(repository_source(app, &repo, path, &commit, &blob, text));
+        }
+        return read_text_source(app, &repo, path, &commit, source_index::MAX_FILE_BYTES).await;
+    }
     let reference = repo.head.as_deref().unwrap_or(&repo.branch);
-    let mut source = read_text_source(app, &repo, path, reference).await?;
-    source.truncated = source.text.chars().count() > offset.saturating_add(6500);
-    source.text = source.text.chars().skip(offset).take(6500).collect();
-    Ok(source)
+    read_text_source(app, &repo, validated, reference, DIRECT_FILE_BYTES).await
 }
 
 async fn read_text_source(
@@ -1286,15 +1318,31 @@ async fn read_text_source(
     repo: &Repo,
     path: &str,
     reference: &str,
+    max_file_bytes: usize,
 ) -> Result<crate::sources::Source> {
     use base64::Engine;
 
-    let file = contents(app, repo, path, reference).await?;
+    let file = contents_with_limit(
+        app,
+        repo,
+        path,
+        reference,
+        CONTENTS_RESPONSE_BYTES.max(max_file_bytes * 2),
+    )
+    .await?;
+    let size_error = || {
+        ApiError::bad(format!(
+            "Выберите текстовый файл до {} КиБ.",
+            max_file_bytes / 1024
+        ))
+    };
     if file["type"] != "file"
         || file["encoding"] != "base64"
-        || file["size"].as_u64().is_none_or(|size| size > 128 * 1024)
+        || file["size"]
+            .as_u64()
+            .is_none_or(|size| size > max_file_bytes as u64)
     {
-        return Err(ApiError::bad("Выберите текстовый файл до 128 КиБ."));
+        return Err(size_error());
     }
     let encoded = file["content"].as_str().ok_or_else(ApiError::missing)?;
     let encoded = encoded
@@ -1304,6 +1352,9 @@ async fn read_text_source(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| ApiError::bad("GitHub вернул неподдерживаемый файл."))?;
+    if bytes.len() > max_file_bytes {
+        return Err(size_error());
+    }
     let text = String::from_utf8(bytes)
         .map_err(|_| ApiError::bad("Для контекста нужен текстовый файл в UTF-8."))?;
     if text.contains('\0') || intelligence::looks_sensitive(&text) {
@@ -1311,6 +1362,24 @@ async fn read_text_source(
             "Файл содержит бинарные данные или признаки секрета.",
         ));
     }
+    Ok(repository_source(
+        app,
+        repo,
+        path,
+        reference,
+        file["sha"].as_str().unwrap_or_default(),
+        text,
+    ))
+}
+
+fn repository_source(
+    app: &App,
+    repo: &Repo,
+    path: &str,
+    reference: &str,
+    blob: &str,
+    text: String,
+) -> crate::sources::Source {
     let mut href = url::Url::parse("https://github.com/").expect("fixed GitHub origin");
     {
         let mut segments = href.path_segments_mut().expect("fixed hierarchical URL");
@@ -1322,11 +1391,8 @@ async fn read_text_source(
                 .extend(path.split('/'));
         }
     }
-    let fingerprint = file["sha"]
-        .as_str()
-        .and_then(|value| value.get(..8))
-        .unwrap_or_default();
-    Ok(crate::sources::Source {
+    let fingerprint = blob.get(..8).unwrap_or_default();
+    crate::sources::Source {
         kind: "repository_file".into(),
         title: format!("{} · {path} @{fingerprint}", repo.full_name),
         href: if app.config.sample && repo.full_name == crate::fixture::REPOSITORY {
@@ -1336,7 +1402,7 @@ async fn read_text_source(
         },
         text,
         truncated: false,
-    })
+    }
 }
 
 #[cfg(test)]
