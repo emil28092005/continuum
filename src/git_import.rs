@@ -52,8 +52,8 @@ pub(crate) async fn queue(
          ON CONFLICT(kind,input_id) DO UPDATE SET status='queued',run_at=now(),attempts=0,last_error=NULL,
            lease_token=NULL,lease_until=NULL
          WHERE $4 OR jobs.status IN ('failed','succeeded')",
-    ).bind(Uuid::new_v4()).bind(project).bind(repo).bind(tracking_changed).execute(db).await?;
-    Ok(())
+    ).bind(Uuid::new_v4()).bind(project).bind(repo).bind(tracking_changed).execute(&mut *db).await?;
+    crate::source_index::queue(db, project, repo, tracking_changed).await
 }
 
 async fn start(
@@ -95,9 +95,16 @@ async fn branches(
     .fetch_one(&mut *tx)
     .await?;
     let mut items = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object('name',name,'head',head,'primary',name=$3,'coverage',coverage)
-         FROM repository_branches WHERE repository_id=$1 AND NOT deleted
-           AND ($4 OR name=$3) AND ($2::text IS NULL OR name>$2) ORDER BY name LIMIT 31",
+        "WITH observed AS (SELECT name,head,coverage,deleted FROM repository_branches WHERE repository_id=$1),
+              indexed AS (SELECT branch,head,indexed_files FROM repository_code_branches WHERE repository_id=$1),
+              available AS (
+                SELECT coalesce(o.name,i.branch) AS name,coalesce(o.head,i.head) AS head,
+                  coalesce(o.coverage,'unknown') AS coverage,i.head AS indexed_head,i.indexed_files
+                FROM observed o FULL JOIN indexed i ON i.branch=o.name WHERE o.deleted IS DISTINCT FROM true
+              )
+         SELECT jsonb_build_object('name',name,'head',head,'primary',name=$3,'coverage',coverage,
+              'indexed_head',indexed_head,'indexed_files',indexed_files)
+         FROM available WHERE ($4 OR name=$3) AND ($2::text IS NULL OR name>$2) ORDER BY name LIMIT 31",
     )
     .bind(repo)
     .bind(query.after)
@@ -356,6 +363,16 @@ pub(crate) async fn read<T: DeserializeOwned>(
     name: &str,
     url: url::Url,
 ) -> std::result::Result<(T, bool), Failure> {
+    read_limited(app, project, name, url, MAX_RESPONSE).await
+}
+
+pub(crate) async fn read_limited<T: DeserializeOwned>(
+    app: &App,
+    project: Uuid,
+    name: &str,
+    url: url::Url,
+    max_response: usize,
+) -> std::result::Result<(T, bool), Failure> {
     let mut response = git::github_get(app, project, name, url)
         .send()
         .await
@@ -392,7 +409,7 @@ pub(crate) async fn read<T: DeserializeOwned>(
         .is_some_and(|links| links.split(',').any(|link| link.contains("rel=\"next\"")));
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| timed_out())? {
-        if bytes.len() + chunk.len() > MAX_RESPONSE {
+        if bytes.len() + chunk.len() > max_response {
             return Err(invalid_response());
         }
         bytes.extend(chunk);

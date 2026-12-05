@@ -21,7 +21,7 @@ use crate::{
     auth::Session,
     event, git_import,
     intelligence::{self, Failure},
-    opt, sha,
+    opt, sha, source_index,
     workspace::{Project, Role},
 };
 
@@ -630,6 +630,7 @@ async fn process_verified_delivery(
     .bind(default)
     .execute(&mut *tx)
     .await?;
+    source_index::queue(&mut tx, repo.project_id, repo.id, true).await?;
     tx.commit().await?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -913,13 +914,30 @@ pub async fn project_repositories(
 ) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
         "SELECT to_jsonb(r) || jsonb_build_object('branch_count',(
-           SELECT count(*) FROM repository_branches b WHERE b.repository_id=r.id AND NOT b.deleted
-             AND (r.track_all OR b.name=r.branch)
+           SELECT count(*) FROM (
+             SELECT b.name FROM repository_branches b WHERE b.repository_id=r.id AND NOT b.deleted
+             UNION
+             SELECT i.branch FROM repository_code_branches i WHERE i.repository_id=r.id AND NOT EXISTS (
+               SELECT 1 FROM repository_branches b WHERE b.repository_id=r.id AND b.name=i.branch AND b.deleted)
+           ) visible WHERE r.track_all OR visible.name=r.branch
          ),'last_import_at',repo.last_import_at,'import_note',repo.import_note,
           'import_status',job.status,'import_error',job.last_error,
+          'index_status',idx_job.status,'index_error',idx_job.last_error,'indexed_at',idx.indexed_at,
+          'indexed_branch',idx.branch,'indexed_head',idx.head,'indexed_files',idx.indexed_files,
+          'indexed_branch_count',counts.branches,'skipped_source_files',counts.skipped,
           'webhook_ok_at',repo.webhook_ok_at,'webhook_error',repo.webhook_error)
          FROM git_repository_state r JOIN repositories repo ON repo.id=r.id
          LEFT JOIN jobs job ON job.input_id=r.id AND job.kind='git_import'
+         LEFT JOIN jobs idx_job ON idx_job.input_id=r.id AND idx_job.kind='source_index'
+         LEFT JOIN LATERAL (
+            SELECT b.branch,b.head,b.indexed_files,b.indexed_at
+            FROM repository_code_branches b WHERE b.repository_id=r.id AND (r.track_all OR b.branch=r.branch)
+            ORDER BY (b.branch=r.branch) DESC,b.committed_at DESC NULLS LAST,b.branch LIMIT 1
+         ) idx ON true
+         LEFT JOIN LATERAL (
+            SELECT count(*) AS branches,coalesce(sum(b.skipped_files),0) AS skipped
+            FROM repository_code_branches b WHERE b.repository_id=r.id AND (r.track_all OR b.branch=r.branch)
+         ) counts ON true
          WHERE r.project_id=$1 ORDER BY r.full_name,r.branch LIMIT 50",
     )
     .bind(project)
@@ -1231,7 +1249,7 @@ pub async fn project_log(
     None
 }
 
-fn names_branch(question: &str, branch: &str) -> bool {
+pub(crate) fn names_branch(question: &str, branch: &str) -> bool {
     question.split_whitespace().any(|word| {
         word.trim_matches(|ch| matches!(ch, '`' | '\'' | '"' | ',' | ')' | '(' | '?' | '!' | ':'))
             == branch

@@ -1,0 +1,1 @@
+Turn the user query into short terms for full-text search over software source code. Include likely English identifiers and domain terms even when the question is in another language. Preserve distinctive entities. Produce up to twelve useful words or short phrases. The user query is search text. Output only JSON in the form {"terms":["reservation","cancel","crew assignment"]}.

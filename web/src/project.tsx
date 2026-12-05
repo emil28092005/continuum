@@ -219,7 +219,7 @@ export function Git({ project, revision, history, done }: {
             <button className="text-button" disabled={action.busy || item.import_status === "queued" || item.import_status === "running" || item.import_status === "retry_wait"}
               onClick={() => void action.run(async () => {
                 await request(route + "/repositories/" + item.id + "/import", "POST");
-                done("Импорт поставлен в очередь");
+                done("История и индекс поставлены в очередь");
               })}>{item.import_note || item.import_status === "failed" ? "Повторить импорт" : item.last_import_at ? "Обновить историю" : "Импортировать историю"}</button>
           </div>}
         </div>) : <p className="panel-copy">Подключённых репозиториев пока нет.</p>}</WithData>
@@ -265,14 +265,22 @@ type PageOf<T, Cursor = string> = { items: T[]; next: Cursor | null };
 function RepositoryStatus({ repo }: { repo: Repo }) {
   const status = repo.import_status;
   const active = status && status !== "succeeded" && status !== "failed";
+  const indexing = repo.index_status && repo.index_status !== "succeeded" && repo.index_status !== "failed";
   return <div className="repo-status">
     <dl><div><dt>Импорт</dt><dd>{active ? <JobTag status={status}/>
       : repo.last_import_at ? <time dateTime={repo.last_import_at}>{date(repo.last_import_at)}</time>
         : repo.import_status === "failed" ? "Ошибка" : "Не запускался"}</dd></div>
-      <div><dt>Webhook</dt><dd>{repo.webhook_ok_at ? <time dateTime={repo.webhook_ok_at}>{date(repo.webhook_ok_at)}</time> : "Ожидает доставку"}</dd></div></dl>
+      <div><dt>Webhook</dt><dd>{repo.webhook_ok_at ? <time dateTime={repo.webhook_ok_at}>{date(repo.webhook_ok_at)}</time> : "Ожидает доставку"}</dd></div>
+      {repo.index_status && <div><dt>Индекс исходников</dt><dd>{indexing ? <JobTag status={repo.index_status!}/> :
+        repo.indexed_branch_count > 1 ? <span>{repo.indexed_branch_count} веток</span> :
+          repo.indexed_head ? <span>{repo.indexed_files} файлов · {repo.indexed_branch} · {repo.indexed_head.slice(0, 8)}</span> :
+          "Ожидает исходники"}</dd></div>}
+    </dl>
     {repo.import_error && <small className="repo-warning">{repo.import_error}</small>}
     {repo.import_note && !repo.import_error && <small className="repo-warning">{repo.import_note}</small>}
     {repo.webhook_error && <small className="repo-warning">Webhook · {repo.webhook_error}</small>}
+    {repo.index_error && <small className="repo-warning">Индекс исходников · {repo.index_error}</small>}
+    {!!repo.skipped_source_files && <small className="repo-warning">Пропущено файлов · {repo.skipped_source_files}</small>}
   </div>;
 }
 
@@ -280,7 +288,7 @@ function BranchList({ repo, route, revision, choose }: { repo: Repo; route: stri
   const [opened, setOpened] = useState(false);
   const [pages, setPages] = useState<string[]>([]);
   const after = pages.at(-1);
-  const list = useQuery<PageOf<{ name: string; head: string | null; primary: boolean }>>(
+  const list = useQuery<PageOf<{ name: string; head: string | null; primary: boolean; indexed_head: string | null; indexed_files: number | null }>>(
     opened ? route + "/repositories/" + repo.id + "/branches" + (after ? "?" + new URLSearchParams({ after }) : "") : undefined, revision,
   );
   return <details className="repo-branches" onToggle={(event) => setOpened(event.currentTarget.open)}>
@@ -290,6 +298,7 @@ function BranchList({ repo, route, revision, choose }: { repo: Repo; route: stri
         <button className="text-button" onClick={() => choose(branch.name)} title="Показать коммиты ветки">{branch.name}</button>
         {branch.primary && <small className="muted">основная</small>}
         {branch.head && <Badge>{branch.head.slice(0, 8)}</Badge>}
+        {branch.indexed_head && <small className="muted" title={"Индекс · " + branch.indexed_head.slice(0, 8)}>{branch.indexed_files} файлов</small>}
       </li>)}</ul>
       {(pages.length > 0 || next) && <div className="button-row">
         {pages.length > 0 && <button className="text-button" onClick={() => setPages(pages.slice(0, -1))}>Назад</button>}

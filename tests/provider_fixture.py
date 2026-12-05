@@ -93,7 +93,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(429, {"message": "fixture rate limit"}, {"Retry-After": "1"})
                 return
             context = json.loads(payload["messages"][1]["content"])
-            if "working_draft" in context:
+            if "search_query" in context:
+                terms = ["release pending builders"] if "бронь бригады" in context["search_query"] else []
+                result = {"terms": terms}
+            elif "working_draft" in context:
                 details = context["clarifications"]
                 result = {
                     "title": "Сохранить позицию в диалоге",
@@ -108,9 +111,24 @@ class Handler(BaseHTTPRequestHandler):
                 calls["answers"] = calls.get("answers", 0) + 1
                 self_question = "возможности" in context["question"].lower()
                 sources = context["sources"]
-                source = next(item for item in sources if item["kind"] == "assistant_capabilities") if self_question else sources[0]
+                if self_question:
+                    selected = [next(item for item in sources if item["kind"] == "assistant_capabilities")]
+                elif "verify combined context" in context["question"].lower():
+                    selected = [item for item in sources if item["kind"] == "repository_code"]
+                    assert any("void ReorderIncubationQueue" in item["text"] and "Atmosphere.Layout()" in item["text"]
+                               for item in selected), sources
+                    assert any("class Atmosphere" in item["text"] and "AirDensity" in item["text"]
+                               for item in selected), sources
+                    selected += [next(item for item in sources if item["kind"] == kind)
+                                 for kind in ("repository_overview", "task", "document", "context_file")]
+                elif "verify branch comparison" in context["question"].lower():
+                    selected = [item for item in sources if item["kind"] == "repository_code"]
+                    assert any("· develop · " in item["title"] for item in selected), sources
+                    assert any("· feature/visual · " in item["title"] for item in selected), sources
+                else:
+                    selected = sources[:1]
                 result = {"answer": "Я ассистент проекта в Continuum." if self_question else "Сведения подтверждены источником проекта.", "insufficient": False,
-                          "citations": [{"source": source["number"], "quote": source["text"].strip()[:100]}]}
+                          "citations": [{"source": item["number"], "quote": item["text"].strip()[:100]} for item in selected]}
             elif "pairs" in context:
                 calls["extract"] += 1
                 result = {"requirements": [

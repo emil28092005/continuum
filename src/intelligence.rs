@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -140,6 +143,10 @@ pub fn manual(old: &[Section], new: &[Section], fixture: bool) -> Vec<Change> {
 }
 
 pub fn looks_sensitive(input: &str) -> bool {
+    static QUOTED_CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|password)\b["']?\s*[:=]\s*["'][^"'\r\n]{4,}["']"#)
+            .expect("static credential pattern")
+    });
     let input = input.to_ascii_lowercase();
     [
         "private key-----",
@@ -156,6 +163,7 @@ pub fn looks_sensitive(input: &str) -> bool {
     ]
     .iter()
     .any(|marker| input.contains(marker))
+        || QUOTED_CREDENTIAL.is_match(&input)
 }
 
 async fn request<'a>(

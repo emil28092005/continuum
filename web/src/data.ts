@@ -110,6 +110,9 @@ export type Repo = {
   track_all: boolean; branch_count: number;
   last_import_at: string | null; import_status: JobStatus | null; import_note: string | null; import_error: string | null;
   webhook_ok_at: string | null; webhook_error: string | null;
+  index_status: JobStatus | null; index_error: string | null; indexed_at: string | null;
+  indexed_branch_count: number;
+  indexed_branch: string | null; indexed_head: string | null; indexed_files: number | null; skipped_source_files: number | null;
 };
 export type Commit = {
   id: string; sha: string; message: string; summary: string | null; summary_mode: "metadata" | "deepseek" | null;

@@ -18,6 +18,7 @@ use crate::{
     documents::Section,
     drafts, event, git, git_import,
     intelligence::{self, Change, Failure},
+    source_index,
     workspace::{Project, Role},
 };
 
@@ -43,6 +44,7 @@ enum Outcome {
     Answer(assistant::Answer),
     Draft(Value),
     Import(git_import::Snapshot),
+    SourceIndex(source_index::Snapshot),
 }
 
 impl Outcome {
@@ -51,7 +53,7 @@ impl Outcome {
             Self::Comparison { mode, .. } => *mode == "deepseek",
             Self::Git(summary) => summary.mode == "deepseek",
             Self::Answer(_) | Self::Draft(_) => true,
-            Self::Import(_) => false,
+            Self::Import(_) | Self::SourceIndex(_) => false,
         }
     }
 }
@@ -128,21 +130,23 @@ async fn retry(
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn claim(db: &PgPool) -> std::result::Result<Option<Job>, sqlx::Error> {
+async fn claim(db: &PgPool, indexing: bool) -> std::result::Result<Option<Job>, sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE jobs SET status='failed',last_error='Задание несколько раз прервалось. Запустите повтор.',lease_token=NULL,lease_until=NULL
-         WHERE status='running' AND lease_until<=now() AND attempts>=$1",
-    ).bind(MAX_ATTEMPTS).execute(&mut *tx).await?;
+         WHERE status='running' AND lease_until<=now() AND attempts>=$1 AND (kind='source_index')=$2",
+    ).bind(MAX_ATTEMPTS).bind(indexing).execute(&mut *tx).await?;
     let job=sqlx::query_as::<_,Job>(
         "WITH next AS (
-            SELECT id FROM jobs WHERE attempts<$2 AND
-                ((status IN ('queued','retry_wait') AND run_at<=now()) OR (status='running' AND lease_until<=now()))
+            SELECT id FROM jobs WHERE attempts<$2 AND (kind='source_index')=$3 AND
+                ((status IN ('queued','retry_wait') AND run_at<=now()) OR (status='running' AND lease_until<=now())
+                 OR ($3 AND status='succeeded' AND run_at<=now()))
             ORDER BY run_at,id FOR UPDATE SKIP LOCKED LIMIT 1
         )
-        UPDATE jobs j SET status='running',attempts=j.attempts+1,lease_token=$1,lease_until=now()+interval '75 seconds'
+        UPDATE jobs j SET status='running',attempts=j.attempts+1,lease_token=$1,
+            lease_until=now()+CASE WHEN $3 THEN interval '210 seconds' ELSE interval '75 seconds' END
         FROM next WHERE j.id=next.id RETURNING j.id,j.project_id,j.kind,j.input_id,j.lease_token,j.attempts,j.manual_only",
-    ).bind(Uuid::new_v4()).bind(MAX_ATTEMPTS).fetch_optional(&mut *tx).await?;
+    ).bind(Uuid::new_v4()).bind(MAX_ATTEMPTS).bind(indexing).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(job)
 }
@@ -166,6 +170,11 @@ async fn work(app: &App, job: &Job) -> std::result::Result<Outcome, Failure> {
     if job.kind == "git_import" {
         return Ok(Outcome::Import(
             git_import::fetch(app, job.project_id, job.input_id).await?,
+        ));
+    }
+    if job.kind == "source_index" {
+        return Ok(Outcome::SourceIndex(
+            source_index::fetch(app, job.project_id, job.input_id).await?,
         ));
     }
     let (old,new,demo,enabled)=sqlx::query_as::<_,(Value,Value,bool,bool)>(
@@ -303,6 +312,19 @@ async fn finish(
                 succeed(&mut tx, job.id).await?;
             }
         }
+        Ok(Outcome::SourceIndex(snapshot)) => {
+            let more = snapshot.more;
+            source_index::store(&mut tx, job.input_id, snapshot).await?;
+            sqlx::query(
+                "UPDATE jobs SET status=CASE WHEN $2 THEN 'queued' ELSE 'succeeded' END,attempts=0,
+                 run_at=CASE WHEN $2 THEN now() ELSE now()+interval '15 minutes' END,
+                 last_error=NULL,lease_token=NULL,lease_until=NULL WHERE id=$1",
+            )
+            .bind(job.id)
+            .bind(more)
+            .execute(&mut *tx)
+            .await?;
+        }
         Err(failure) => {
             if job.kind == "answer" {
                 sqlx::query(
@@ -319,7 +341,9 @@ async fn finish(
             sqlx::query("UPDATE jobs SET status=$2,last_error=$3,run_at=now()+$4*interval '1 second',lease_token=NULL,lease_until=NULL WHERE id=$1")
                 .bind(job.id).bind(if retry.is_some() {"retry_wait"} else {"failed"}).bind(failure.message)
                 .bind(delay as f64).execute(&mut *tx).await?;
-            if retry.is_none() && !matches!(job.kind.as_str(), "answer" | "task_draft") {
+            if retry.is_none()
+                && !matches!(job.kind.as_str(), "answer" | "task_draft" | "source_index")
+            {
                 event(
                     &mut tx,
                     job.project_id,
@@ -343,11 +367,15 @@ async fn succeed(db: &mut PgConnection, job: Uuid) -> Result<()> {
 
 pub async fn run(app: App) {
     tracing::info!("Continuum worker started");
+    tokio::join!(run_jobs(&app, false), run_jobs(&app, true));
+}
+
+async fn run_jobs(app: &App, indexing: bool) {
     loop {
-        match claim(&app.db).await {
+        match claim(&app.db, indexing).await {
             Ok(Some(job)) => {
-                let outcome = work(&app, &job).await;
-                if let Err(error) = finish(&app, &job, outcome).await {
+                let outcome = work(app, &job).await;
+                if let Err(error) = finish(app, &job, outcome).await {
                     tracing::warn!(job=%job.id,detail=%error.1,"job result could not be saved");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -399,15 +427,15 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        let first = claim(&app.db).await.unwrap().unwrap();
+        let first = claim(&app.db, false).await.unwrap().unwrap();
         assert_eq!(first.project_id, project);
-        assert!(claim(&app.db).await.unwrap().is_none());
+        assert!(claim(&app.db, false).await.unwrap().is_none());
         sqlx::query("UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1")
             .bind(first.id)
             .execute(&app.db)
             .await
             .unwrap();
-        let second = claim(&app.db).await.unwrap().unwrap();
+        let second = claim(&app.db, false).await.unwrap().unwrap();
         assert_eq!(second.id, first.id);
         assert_ne!(second.lease_token, first.lease_token);
         assert_eq!(second.attempts, 2);

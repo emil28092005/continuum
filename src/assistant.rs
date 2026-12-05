@@ -19,6 +19,7 @@ use crate::{
     auth::Session,
     context_bank, git,
     intelligence::{self, Failure, StreamingPrompt},
+    repository_context,
     sources::{self, Source},
     validate_text, worker,
     workspace::{Project, Role},
@@ -322,6 +323,12 @@ fn likely_path(question: &str) -> Option<&str> {
         })
 }
 
+fn asks_branch_head(question: &str) -> bool {
+    question.contains("ветк")
+        || question.to_lowercase().contains("branch")
+        || question.contains("SHA")
+}
+
 async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
     let Ok(mut db) = app.db.acquire().await else {
         return Vec::new();
@@ -331,6 +338,11 @@ async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
     };
     drop(db);
     if asks_project_log(question) {
+        if let Ok(logs) = repository_context::project_log(&app.db, project, question).await
+            && !logs.is_empty()
+        {
+            return logs;
+        }
         let candidates = repos
             .iter()
             .filter_map(|repo| repo["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()))
@@ -361,10 +373,7 @@ async fn git_source(app: &App, project: Uuid, question: &str) -> Vec<Source> {
         .as_str()
         .unwrap_or("Ветка ещё не наблюдалась через push.");
     let mut result = Vec::new();
-    if question.contains("ветк")
-        || question.to_lowercase().contains("branch")
-        || question.contains("SHA")
-    {
+    if asks_branch_head(question) {
         result.push(Source {
             kind: "repository".into(),
             title: repo["full_name"].as_str().unwrap_or("GitHub").into(),
@@ -409,7 +418,8 @@ fn shorten_sources(items: &mut Vec<Source>, question: &str) {
             .expect("static project log date")
     });
     let terms = sources::keywords(question);
-    let mut remaining = 21_000usize;
+    let mut repository_remaining = 35_000usize;
+    let mut project_remaining = 15_000usize;
     for source in items.iter_mut() {
         if source.kind == "project_log" && source.text.chars().count() > 5900 {
             let mut dated = source
@@ -444,20 +454,29 @@ fn shorten_sources(items: &mut Vec<Source>, question: &str) {
         }
         let limit = match source.kind.as_str() {
             "project_log" => 5900,
-            "repository_file" | "context_file" => 2600,
+            "repository_code" => 6800,
+            "repository_overview" | "repository_file" | "context_file" => 2600,
             _ => 1150,
+        };
+        let remaining = if matches!(
+            source.kind.as_str(),
+            "repository_code" | "repository_overview"
+        ) {
+            &mut repository_remaining
+        } else {
+            &mut project_remaining
         };
         let mut end = 0;
         for (offset, ch) in source.text.char_indices().take(limit) {
             let next = offset + ch.len_utf8();
-            if next > remaining {
+            if next > *remaining {
                 break;
             }
             end = next;
         }
         source.truncated |= source.text.len() > end;
         source.text.truncate(end);
-        remaining -= end;
+        *remaining -= end;
     }
     items.retain(|source| !source.text.trim().is_empty());
 }
@@ -537,12 +556,32 @@ pub async fn answer(
             .map_err(|_|Failure::permanent("Не удалось прочитать выбранный файл GitHub. Проверьте путь и доступ к репозиторию."))?;
         items.insert(0, file);
     } else {
-        let mut git = git_source(app, project, &question).await;
+        let mut code = if !recent
+            && !asks_project_log(&question)
+            && !query.contains("возможност")
+            && !query.contains("what can you")
+            && !items.first().is_some_and(|source| {
+                source.kind == "context_file" && query.contains(&source.title.to_lowercase())
+            }) {
+            find_code(app, project, job, &question, create_context).await
+        } else {
+            Vec::new()
+        };
+        let mut git = if code.is_empty() || asks_branch_head(&question) {
+            git_source(app, project, &question).await
+        } else {
+            Vec::new()
+        };
         if git.iter().any(|source| source.kind == "project_log") {
             items.retain(|source| source.kind != "commit");
             git.append(&mut items);
             items = git;
         } else {
+            if !code.is_empty() {
+                items.retain(|source| source.kind != "commit");
+                code.append(&mut items);
+                items = code;
+            }
             items.extend(git);
         }
     }
@@ -605,4 +644,61 @@ pub async fn answer(
     )
     .await?;
     combine(response, &items)
+}
+
+async fn find_code(
+    app: &App,
+    project: Uuid,
+    job: Uuid,
+    question: &str,
+    create_context: bool,
+) -> Vec<Source> {
+    let code = repository_context::search(
+        &app.db,
+        project,
+        question,
+        question,
+        repository_context::overview_question(question),
+    )
+    .await
+    .unwrap_or_default();
+    if !code.is_empty()
+        || create_context
+        || question.split_whitespace().count() < 3
+        || !repository_context::available(&app.db, project)
+            .await
+            .unwrap_or(false)
+    {
+        return code;
+    }
+    #[derive(Deserialize)]
+    struct Queries {
+        terms: Vec<String>,
+    }
+    let input = json!({ "search_query": question });
+    let expanded = tokio::time::timeout(
+        Duration::from_secs(6),
+        intelligence::live::<Queries>(
+            app,
+            project,
+            job,
+            "repository-search-v1",
+            include_str!("../prompts/repository-search-v1.txt"),
+            &input,
+        ),
+    )
+    .await;
+    let Ok(Ok(expanded)) = expanded else {
+        return code;
+    };
+    let terms = expanded
+        .terms
+        .iter()
+        .take(12)
+        .map(|term| term.chars().take(60).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    repository_context::search(&app.db, project, question, &terms, false)
+        .await
+        .unwrap_or_default()
 }

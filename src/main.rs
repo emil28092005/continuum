@@ -10,6 +10,8 @@ mod git;
 mod git_import;
 mod intelligence;
 mod mcp;
+mod repository_context;
+mod source_index;
 mod sources;
 mod tasks;
 mod worker;
