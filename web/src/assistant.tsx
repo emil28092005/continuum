@@ -179,8 +179,8 @@ export function Assistant({ project, revision, configured, fileId, done }: {
 
   const hintText = drafting ? "Опиши задачу своими словами" : contextMode ? "Опиши файл, который нужно создать" : questionHints[canDraft ? hint : hint % 2];
   return <div className={"assistant-layout" + (contextOpen ? " context-open" : "")}>
-    <section className="assistant-surface assistant-chat" aria-labelledby="assistant-heading">
-      <ChatBackdrop filled={Boolean(turns?.length)} />
+    <ChatBackdrop filled={Boolean(turns?.length)} />
+    <section className="assistant-surface" aria-labelledby="assistant-heading">
       <div className="chat-top">
         <MessageSquare size={19} /><h1 id="assistant-heading">Ассистент</h1>
         {allowed && <span className="chat-provider">DeepSeek</span>}
