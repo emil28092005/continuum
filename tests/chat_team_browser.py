@@ -1,5 +1,6 @@
 """Verify the chat composer and pending invitations on a local sample project."""
 import os
+import re
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -16,6 +17,12 @@ with sync_playwright() as playwright:
     page.goto(ORIGIN)
     page.get_by_role("button", name="Алина Ветрова").click()
     expect(page.get_by_role("heading", name="Ассистент", exact=True)).to_be_visible()
+    backdrop = page.locator(".chat-backdrop")
+    expect(backdrop).to_have_attribute("aria-hidden", "true")
+    expect(backdrop).to_have_css("pointer-events", "none")
+    page.emulate_media(reduced_motion="reduce")
+    expect(backdrop.locator("canvas")).to_have_css("display", "none")
+    page.emulate_media(reduced_motion="no-preference")
     composer = page.get_by_role("textbox", name="Вопрос ассистенту")
     expect(composer).to_have_value("")
     expect(composer).to_have_attribute("placeholder", "Попроси меня объяснить последние изменения")
@@ -41,6 +48,7 @@ with sync_playwright() as playwright:
     assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
     draft.get_by_role("button", name="Сохранить задачу").click()
     expect(page.get_by_role("link", name="Открыть задачу")).to_be_visible()
+    expect(backdrop).to_have_attribute("data-filled", "true")
 
     page.get_by_role("button", name="Меню", exact=True).click()
     nav = page.get_by_role("navigation", name="Проект", exact=True)
@@ -59,8 +67,9 @@ with sync_playwright() as playwright:
     page.get_by_role("button", name="Меню", exact=True).click()
     page.get_by_role("link", name="Обзор проекта", exact=True).click()
     page.get_by_role("link", name="Git", exact=True).click()
-    page.get_by_role("button", name="Импортировать историю", exact=True).click()
-    expect(page.get_by_text("Импорт поставлен в очередь", exact=True)).to_be_visible()
+    with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/import")) as queued:
+        page.get_by_role("button", name=re.compile(r"^(Импортировать историю|Обновить историю|Повторить импорт)$")).click()
+    assert queued.value.status == 202
     owner = Client()
     me = owner.login("owner")
     if me["deepseek_available"]:

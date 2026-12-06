@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, BookOpen, Check, Code2, Copy, FileText, GitBranch, ListTodo, LoaderCircle, LockKeyhole, MessageSquare, PanelRight, Plus, Send, X } from "lucide-react";
+import { ChatBackdrop } from "./chat-backdrop";
 import { admin, api, base, date, edit, gitPage, request, useAction, useQuery, type Artifact, type JobStatus, type Project, type ProjectRef, type Repo, type Task } from "./data";
 import { Badge, Dialog, Empty, JobTag, Page, Popup, Problem, Tag, WithData } from "./ui";
 
@@ -178,7 +179,8 @@ export function Assistant({ project, revision, configured, fileId, done }: {
 
   const hintText = drafting ? "Опиши задачу своими словами" : contextMode ? "Опиши файл, который нужно создать" : questionHints[canDraft ? hint : hint % 2];
   return <div className={"assistant-layout" + (contextOpen ? " context-open" : "")}>
-    <section className="assistant-surface" aria-labelledby="assistant-heading">
+    <section className="assistant-surface assistant-chat" aria-labelledby="assistant-heading">
+      <ChatBackdrop filled={Boolean(turns?.length)} />
       <div className="chat-top">
         <MessageSquare size={19} /><h1 id="assistant-heading">Ассистент</h1>
         {allowed && <span className="chat-provider">DeepSeek</span>}
