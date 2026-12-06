@@ -563,7 +563,7 @@ dialog .form { padding: 15px 17px; }
 .assistant-layout {
   --context-width: clamp(215px, 19vw, 278px);
   position: relative; isolation: isolate; display: grid; grid-template-columns: minmax(0,1fr) 0px;
-  align-items: start; padding-inline: max(0px, (100% - 1540px) / 2);
+  align-items: start;
   transition: grid-template-columns var(--motion-panel) var(--motion-ease);
 }
 .assistant-layout.context-open { grid-template-columns: minmax(0,1fr) var(--context-width); }
